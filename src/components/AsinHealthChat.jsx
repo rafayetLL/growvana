@@ -8,8 +8,9 @@ import { initAsinChat, streamAsinChat } from '../lib/asinHealthApi.js';
 // wire), laid out like the concept's "Chat with ASIN Health Checker" panel.
 //
 // One thread per company, opened on the first question and kept while the screen is
-// open; "New chat" starts the company over. Only the agent's answer is shown — the
-// data-read chips are commented out with the backend's `data_query` frame (2026-10-30).
+// open; "New chat" starts the company over. Each data read the agent makes shows live
+// above its answer, from the backend's `data_query` frame (off 2026-10-30, back on
+// 2026-11-02): the dataset, Amazon or D365, and the parameters the model chose.
 
 const SUGGESTIONS = [
   'Which 3 products sold the most last week?',
@@ -28,6 +29,8 @@ function timeLabel(iso) {
   });
 }
 
+// The data reads, shown since 2026-11-02 as cards (`QueryCard`); until 2026-10-30 they
+// were one-line chips built by this:
 // /** A data read as a short call: `sales(all ASINs, 2026-10-19..2026-10-25, week)`. */
 // function queryLabel(q) {
 //   const parts = [q.asins?.length ? `${q.asins.length} ASIN${q.asins.length > 1 ? 's' : ''}` : 'all ASINs'];
@@ -38,6 +41,48 @@ function timeLabel(iso) {
 //   if (q.fields?.length) parts.push(`${q.fields.length} field${q.fields.length > 1 ? 's' : ''}`);
 //   return `${q.dataset}(${parts.join(', ')})`;
 // }
+
+// The data API's warehouses (asin_health_query.py's WAREHOUSE_NAMES).
+const WAREHOUSE_NAMES = { REBBV: 'Rebelution Batavia', REBWC: 'Rebelution West Chicago', HIGHB: 'Highbar' };
+
+// One data read as the model wrote it: the dataset — D365 when it starts `internal_`,
+// Amazon otherwise — and every parameter it set. A parameter it left out is absent, and
+// the line says what the data API does then.
+function QueryCard({ query: q }) {
+  const d365 = String(q.dataset || '').startsWith('internal_');
+  const rows = [
+    ['ASINs', q.asins?.length ? q.asins.join(', ') : 'all'],
+    ['Dates', q.date_from || q.date_to ? `${q.date_from || '…'} → ${q.date_to || 'latest'}` : 'default'],
+    q.grain && q.grain !== 'day' && ['Grain', q.grain],
+    q.warehouse && ['Warehouse', `${q.warehouse} · ${WAREHOUSE_NAMES[q.warehouse] || ''}`],
+    q.open_only && ['Open only', 'yes'],
+    q.fields?.length && ['Fields', q.fields.join(', ')],
+  ].filter(Boolean);
+  return (
+    <div className="rounded-lg border border-[#e7e4da] bg-[#f8f7f2] px-2.5 py-1.5 text-[11.5px] dark:border-slate-600 dark:bg-slate-900">
+      <div className="flex items-center gap-1.5">
+        <span
+          className={`rounded px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide ${
+            d365
+              ? 'bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300'
+              : 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+          }`}
+        >
+          {d365 ? 'D365' : 'Amazon'}
+        </span>
+        <span className="font-mono font-semibold text-[#0D1B4B] dark:text-slate-200">{q.dataset}</span>
+      </div>
+      <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-ink-600 dark:text-slate-400">
+        {rows.map(([label, value]) => (
+          <React.Fragment key={label}>
+            <dt className="text-ink-400 dark:text-slate-500">{label}</dt>
+            <dd className="min-w-0 break-words font-mono text-[11px]">{value}</dd>
+          </React.Fragment>
+        ))}
+      </dl>
+    </div>
+  );
+}
 
 function AgentAvatar() {
   return (
@@ -52,6 +97,16 @@ function AgentMessage({ message }) {
     <div className="flex items-start gap-3">
       <AgentAvatar />
       <div className="min-w-0 flex-1 rounded-2xl bg-ink-100 px-4 py-3 text-[14px] leading-relaxed text-ink-800 dark:bg-slate-800 dark:text-slate-200">
+        {message.queries?.length > 0 && (
+          <div className="mb-2.5 space-y-1.5">
+            <div className="text-[11.5px] text-ink-500 dark:text-slate-400">
+              Read {message.queries.length} dataset{message.queries.length > 1 ? 's' : ''}
+            </div>
+            {message.queries.map((q, i) => (
+              <QueryCard key={i} query={q} />
+            ))}
+          </div>
+        )}
         {/* The data-read chips, until 2026-10-30:
         {message.queries.length > 0 && (
           <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-500 dark:text-slate-400">
@@ -196,8 +251,8 @@ export default function AsinHealthChat({ companies, selected }) {
       for await (const frame of streamAsinChat(threadId, question, ctrl.signal)) {
         if (frame.type === 'ai_message_token') {
           updateAnswer(id, (m) => ({ text: m.text + (frame.content || '') }));
-        // } else if (frame.type === 'data_query') {
-        //   updateAnswer(id, (m) => ({ queries: [...m.queries, frame.query] }));
+        } else if (frame.type === 'data_query') {
+          updateAnswer(id, (m) => ({ queries: [...(m.queries || []), frame.query] }));
         } else if (frame.type === 'done') {
           updateAnswer(id, (m) => ({ text: frame.ai_message || m.text, at: new Date().toISOString() }));
         } else if (frame.type === 'error') {

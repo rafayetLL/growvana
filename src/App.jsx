@@ -155,6 +155,17 @@ function AppInner() {
   // Every screen's sidebar routes the 'documentation' slug here.
   const [showDocs, setShowDocs] = useState(false);
 
+  // A content issue sent from the ASIN Health screen to the PDP agent (2026-11-02):
+  // `{key, productUrl, foundationThreadId, asin}`. The PDP screen fills its setup form
+  // from it once per `key`; the user presses Start.
+  const [pdpHandoff, setPdpHandoff] = useState(null);
+  // In the standalone ASIN Health flow: whether the PDP screen is the one shown.
+  const [asinShowsPdp, setAsinShowsPdp] = useState(false);
+  function sendToPdp(item, openPdp) {
+    setPdpHandoff({ ...item, key: `${item.asin}-${Date.now()}` });
+    openPdp();
+  }
+
   // Where the user is, written down so a reload can put them back. Only the flow —
   // no work, no messages, no artifacts, all of which come from the backend.
   //
@@ -194,6 +205,8 @@ function AppInner() {
     setOverrideThreadId('');
     setView('foundations');
     setShowDocs(false);
+    setPdpHandoff(null);
+    setAsinShowsPdp(false);
   }
 
   // Sidebar nav, shared by every flow. 'documentation' is intercepted here
@@ -435,6 +448,7 @@ function AppInner() {
             projectName={projectName}
             onNewProject={handleNewProject}
             hideFoundation={pdfFlow}
+            handoff={pdpHandoff}
           />
         </div>
         <div className={view === 'forecast_agent' ? 'h-screen' : 'hidden'}>
@@ -456,6 +470,7 @@ function AppInner() {
             onSelectView={handleSidebar}
             projectName={projectName}
             onNewProject={handleNewProject}
+            onSendToPdp={(item) => sendToPdp(item, () => setView('pdp_agent'))}
           />
         </div>
       </>
@@ -528,20 +543,46 @@ function AppInner() {
   }
 
   // Standalone ASIN Health dashboard — picked from the chooser, no session behind it.
+  // The PDP screen a content card sends to lives HERE too, and both stay MOUNTED with
+  // only one shown (2026-11-02): nothing is stored server-side, so unmounting either
+  // would lose its runs, chat or audit. The sidebar moves between the two.
   if (stage === 'asin_health') {
     return (
-      <AsinHealthScreen
-        activeView="asin_health"
-        onSelectView={(slug) => {
-          // No shared project session here; any other nav target starts a fresh
-          // campaign from the chooser instead. Documentation opens over this flow.
-          if (slug === 'documentation') { setShowDocs(true); return; }
-          if (slug !== 'asin_health') handleNewProject();
-        }}
-        hideFoundation
-        projectName="ASIN Health"
-        onNewProject={handleNewProject}
-      />
+      <>
+        <div className={asinShowsPdp ? 'hidden' : 'contents'}>
+          <AsinHealthScreen
+            activeView="asin_health"
+            onSelectView={(slug) => {
+              // No shared project session here; any other nav target starts a fresh
+              // campaign from the chooser instead — except the PDP screen once a
+              // product has been sent to it. Documentation opens over this flow.
+              if (slug === 'documentation') { setShowDocs(true); return; }
+              if (slug === 'pdp_agent' && pdpHandoff) { setAsinShowsPdp(true); return; }
+              if (slug !== 'asin_health') handleNewProject();
+            }}
+            hideFoundation
+            projectName="ASIN Health"
+            onNewProject={handleNewProject}
+            onSendToPdp={(item) => sendToPdp(item, () => setAsinShowsPdp(true))}
+          />
+        </div>
+        {pdpHandoff && (
+          <div className={asinShowsPdp ? 'contents' : 'hidden'}>
+            <PdpAgentScreen
+              onBack={() => setAsinShowsPdp(false)}
+              onSelectView={(slug) => {
+                if (slug === 'documentation') { setShowDocs(true); return; }
+                if (slug === 'asin_health') { setAsinShowsPdp(false); return; }
+                if (slug !== 'pdp_agent') handleNewProject();
+              }}
+              hideFoundation
+              projectName="ASIN Health"
+              onNewProject={handleNewProject}
+              handoff={pdpHandoff}
+            />
+          </div>
+        )}
+      </>
     );
   }
 

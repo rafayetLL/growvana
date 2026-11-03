@@ -751,6 +751,10 @@ export default function PdpAgentScreen({
   // sidebar and nothing else — brand context is required either way, and the
   // setup form is what enforces that.
   hideFoundation = false,
+  // A product sent from the ASIN Health screen (2026-11-02): `{key, productUrl,
+  // foundationThreadId}`. Each new `key` opens a fresh setup form with Amazon, the URL
+  // and that Foundation filled in; the user presses Start.
+  handoff = null,
 }) {
   const taskId = useRef(newId('task')).current;
   // This screen owns the PDP thread. One thread covers exactly ONE product and
@@ -964,8 +968,9 @@ export default function PdpAgentScreen({
   } = useThreadResume('pdp', {
     apply: applyThread,
     // Only restore over the setup form. A screen already showing an audit must not
-    // have it replaced by whatever this browser happened to have open last.
-    shouldRecall: () => phase === 'setup',
+    // have it replaced by whatever this browser happened to have open last — nor a
+    // form a hand-off has just filled in.
+    shouldRecall: () => phase === 'setup' && !handoff,
   });
   // A thread that is GONE and a read that FAILED are both worth saying, and they say
   // different things — one is final, the other is worth another go.
@@ -977,7 +982,20 @@ export default function PdpAgentScreen({
   // second product can be audited without leaving the project. Nothing is sent to
   // the backend — a PDP thread only exists once init has run — and the audit that
   // was on screen is untouched on the server and still in the list.
-  useNewThread('pdp', () => {
+  useNewThread('pdp', resetToSetup);
+
+  // A hand-off starts from the same fresh form + New gives, then fills it in. The
+  // Foundation goes in as the PICKED Blueprint, so the form shows which one is used.
+  const handoffKeyRef = useRef(null);
+  useEffect(() => {
+    if (!handoff || handoff.key === handoffKeyRef.current) return;
+    handoffKeyRef.current = handoff.key;
+    resetToSetup();
+    setProductUrl(handoff.productUrl);
+    setPickedBlueprintId(handoff.foundationThreadId || '');
+  }, [handoff]);
+
+  function resetToSetup() {
     abortRef.current?.abort();
     setProductThreadId(newId('pdp'));
     setPhase('setup');
@@ -1009,7 +1027,7 @@ export default function PdpAgentScreen({
     setImageSets(null);
     setCanvasSel('auditor');
     canvasTouchedRef.current = false;
-  });
+  }
 
   const busy = typing || streamingText !== null;
   // The arc's Auditor step ticks on the PAGE existing, not on an area having

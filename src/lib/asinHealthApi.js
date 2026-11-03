@@ -37,8 +37,9 @@
 //
 // The chat — the one part with a thread, one company per thread:
 //
-//   POST /api/v1/asin-health-chat/init     { thread_id, account_id } → { thread_id, account_id }
-//   POST /api/v1/asin-health-chat/stream   { thread_id, user_message } → SSE frames:
+//   POST /api/v1/asin-health/chat/init     { thread_id, account_id } → { thread_id, account_id }
+//   POST /api/v1/asin-health/chat/stream   { thread_id, user_message } → SSE frames:
+//   (under /asin-health-chat/* until 2026-11-03)
 //     { type: 'ai_message_token', content }   many, in order
 //     { type: 'done', thread_id, ai_message } | { type: 'error', message }
 //   Until 2026-10-30 it also sent { type: 'data_query', query } per data read (commented).
@@ -99,10 +100,94 @@ export async function runAsinHealth(run, accountIds, signal) {
   return postJson('/asin-health/daily', body, 'The daily check failed', signal);
 }
 
+// ── Sending a content issue to the PDP agent (2026-11-02) ─────────────────────────
+//
+// The PDP agent audits an Amazon listing from its page link (`platform: "amazon"`,
+// `path: "page_scrape"`) and needs the company's Foundation thread for its brand
+// context. The real frontend will send its project's own Foundation id; this test screen
+// uses a DUMMY per company, all three on real Amazon listings (2026-11-02): Naturade's most
+// used Foundation (its three newer ones have no Brand Bible, so PDP refuses them), and one
+// each for CRC Industries and DuPont, built from their websites on 2026-11-02 (gap
+// questions skipped). Beachwaver's was 201108d2-dfa2-4e7f-a22f-5a4ce80783cc (archived).
+export const PDP_FOUNDATION_IDS = {
+  naturade: '3dafddae-ecd1-4a37-9127-4941de17d60d',
+  crc_industries: 'b99f5bd2-59ca-477f-8edf-2a404a10d8c4',
+  dupont: 'ce49433d-1ef1-40c6-b739-625f2b6d8b7a',
+};
+
+// Every Amazon marketplace SP-API serves, by its country code and its marketplace ID
+// (developer-docs.amazon/sp-api/docs/marketplace-ids, 2026-11-02), → its site. The site
+// MATTERS: an ASIN lives per marketplace, and the same one can be missing or a different
+// listing on another site (tested 2026-11-02: a UK listing 404s on amazon.com; the Braid
+// Balm 404s on amazon.ca and amazon.com.br). Each site answered on 2026-11-02. SP-API's
+// own `domainName` (Sellers API) is the same value, so an account that carries a domain is
+// used as it is. `GB` is UK's ISO code, which the Sellers API returns.
+const AMAZON_MARKETPLACES = [
+  ['CA', 'A2EUQ1WTGCTBG2', 'www.amazon.ca'],
+  ['US', 'ATVPDKIKX0DER', 'www.amazon.com'],
+  ['MX', 'A1AM78C64UM0Y8', 'www.amazon.com.mx'],
+  ['BR', 'A2Q3Y263D00KWC', 'www.amazon.com.br'],
+  ['IE', 'A28R8C7NBKEWEA', 'www.amazon.ie'],
+  ['ES', 'A1RKKUPIHCS9HS', 'www.amazon.es'],
+  ['UK', 'A1F83G8C2ARO7P', 'www.amazon.co.uk'],
+  ['GB', 'A1F83G8C2ARO7P', 'www.amazon.co.uk'],
+  ['FR', 'A13V1IB3VIYZZH', 'www.amazon.fr'],
+  ['BE', 'AMEN7PMS3EDWL', 'www.amazon.com.be'],
+  ['NL', 'A1805IZSGTT6HS', 'www.amazon.nl'],
+  ['DE', 'A1PA6795UKMFR9', 'www.amazon.de'],
+  ['IT', 'APJ6JRA9NG5V4', 'www.amazon.it'],
+  ['SE', 'A2NODRKZP88ZB9', 'www.amazon.se'],
+  ['ZA', 'AE08WJ6YKNBMC', 'www.amazon.co.za'],
+  ['PL', 'A1C3SOZRARQ6R3', 'www.amazon.pl'],
+  ['EG', 'ARBP9OOSHTCHU', 'www.amazon.eg'],
+  ['TR', 'A33AVAJ2PDY3EV', 'www.amazon.com.tr'],
+  ['SA', 'A17E79C6D8DWNP', 'www.amazon.sa'],
+  ['AE', 'A2VIGQ35RCS4UG', 'www.amazon.ae'],
+  ['IN', 'A21TJRUUN4KGV', 'www.amazon.in'],
+  ['SG', 'A19VAU5U5O7RUS', 'www.amazon.sg'],
+  ['AU', 'A39IBJ37TRP1C6', 'www.amazon.com.au'],
+  ['JP', 'A1VC38T7YXB528', 'www.amazon.co.jp'],
+];
+const AMAZON_HOSTS = {};
+for (const [code, id, host] of AMAZON_MARKETPLACES) {
+  AMAZON_HOSTS[code] = host;
+  AMAZON_HOSTS[id] = host;
+}
+// Only these sites are ever linked to; a domain outside the list is refused, not trusted.
+const KNOWN_SITES = new Set(AMAZON_MARKETPLACES.map(([, , host]) => host));
+// Until 2026-11-02 only four were known:
+// const AMAZON_HOSTS = { US: 'www.amazon.com', UK: 'www.amazon.co.uk', CA: 'www.amazon.ca', DE: 'www.amazon.de' };
+
+/** The product's own page on its marketplace's site: `https://www.amazon.co.uk/dp/<ASIN>`.
+ *  `marketplace` may be a country code (`US`, `UK` / `GB`), an SP-API marketplace ID
+ *  (`ATVPDKIKX0DER`) or the site itself (`www.amazon.de`, `amazon.de`). Null when it is
+ *  none of these, so no link is guessed. */
+export function amazonProductUrl(asin, marketplace) {
+  const value = String(marketplace || '').trim();
+  if (!asin || !value) return null;
+  const site = value.toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const host = site.startsWith('www.') ? site : `www.${site}`;
+  if (KNOWN_SITES.has(host)) return `https://${host}/dp/${asin}`;
+  const known = AMAZON_HOSTS[value.toUpperCase()];
+  return known ? `https://${known}/dp/${asin}` : null;
+}
+
+// A listing whose page Amazon shows. Search-suppressed listings are hidden from search
+// only, so their page still opens; suppressed and inactive ones may have no page.
+const LISTING_HAS_PAGE = new Set(['active', 'search-suppressed']);
+
+/** True when a listing can go to the PDP agent: a CDQ score under 70, not a parent (a
+ *  parent has no page of its own), and a listing status whose page Amazon shows. */
+export function canSendToPdp({ score, role, listingStatus }) {
+  if (score === null || score === undefined || score >= 70) return false;
+  if (role === 'parent') return false;
+  return LISTING_HAS_PAGE.has(listingStatus);
+}
+
 /** Open a chat thread on one company. */
 export function initAsinChat(threadId, accountId, signal) {
   return postJson(
-    '/asin-health-chat/init',
+    '/asin-health/chat/init',
     { thread_id: threadId, account_id: accountId },
     'Could not start the chat',
     signal,
@@ -111,7 +196,7 @@ export function initAsinChat(threadId, accountId, signal) {
 
 /** One question; yields the stream's frames as they arrive. */
 export async function* streamAsinChat(threadId, userMessage, signal) {
-  const res = await fetch(`${API_BASE}/asin-health-chat/stream`, {
+  const res = await fetch(`${API_BASE}/asin-health/chat/stream`, {
     method: 'POST',
     headers: jsonHeaders(),
     body: JSON.stringify({ thread_id: threadId, user_message: userMessage }),

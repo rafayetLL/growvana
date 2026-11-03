@@ -1,10 +1,16 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import Sidebar from './Sidebar.jsx';
 import AsinHealthChat from './AsinHealthChat.jsx';
 import { IconCheck, IconClock, IconZap } from './icons.jsx';
-import { getAsinHealthData, runAsinHealth } from '../lib/asinHealthApi.js';
+import {
+  PDP_FOUNDATION_IDS,
+  amazonProductUrl,
+  canSendToPdp,
+  getAsinHealthData,
+  runAsinHealth,
+} from '../lib/asinHealthApi.js';
 // import { loadMockDailies } from '../lib/asinHealthApi.js';  // the weekly on our dailies, until 2026-10-30
 
 // ASIN Health Checker — our TEST screen (see asinHealthApi.js for the wire). The real
@@ -26,12 +32,17 @@ import { getAsinHealthData, runAsinHealth } from '../lib/asinHealthApi.js';
 // Beside the tabs, the chat (`AsinHealthChat.jsx`): questions about one company,
 // answered from its data.
 //
+// An ASIN's name on any tab (and "Details" on a CDQ card) opens its details dialog
+// (`AsinDetailDialog`, 2026-11-02): the last daily and weekly answers for it, its 14
+// days of raw figures as charts, its content score and its whole listing.
+//
 // A run takes a minute or more and costs model calls, so it only starts on the Run
 // button. The last result of each run is kept in localStorage (a per-viewer
 // convenience — the backend stores nothing), so a reload shows it again.
 
 // { accounts: account_id → account, names: asin → product name }, from the raw data.
-const Lookup = createContext({ accounts: {}, names: {} });
+// `openDetails({ accountId, asin, marketplaceId })` opens the ASIN details dialog.
+const Lookup = createContext({ accounts: {}, names: {}, listings: {}, openDetails: null });
 
 const TABS = [
   { id: 'digest', label: 'Daily digest' },
@@ -45,8 +56,11 @@ const RUN_LABELS = { daily: 'Run daily check', weekly: 'Run weekly' };
 // A version moves when a run's shape changes, so a result saved in the old shape is
 // left behind rather than read: daily `v5` is one alert per ASIN with each rule's spec
 // name (`v4` had no names) and weekly `v7` the week's ASINs with their days and summary
-// (`v6` was `act_on`) — both 2026-10-30.
-const STORAGE_VERSION = { daily: 'v5', weekly: 'v8' };
+// (`v6` was `act_on`) — both 2026-10-30. Daily `v6` and weekly `v9` (2026-11-02): same
+// shapes, but Beachwaver's mock ASINs became real ones, so a run saved before names
+// ASINs the data no longer has. Daily `v7` and weekly `v10` (2026-11-02): every entry
+// carries `marketplace_id`, and the companies became Naturade, CRC Industries and DuPont.
+const STORAGE_VERSION = { daily: 'v7', weekly: 'v10' };
 const STORAGE_KEY = (run) => `growvana.asinHealth.lastRun.${STORAGE_VERSION[run]}.${run}`;
 
 function readStored(run) {
@@ -560,7 +574,8 @@ function AccountHeader({ accountId, meta }) {
 }
 
 // One ASIN's alert: every rule that fired on it, most severe first, and one message.
-function AlertCard({ alert }) {
+// The ASIN and name open its details dialog.
+function AlertCard({ alert, accountId }) {
   const { names } = useContext(Lookup);
   const severity = alert.rules[0]?.severity;
   const high = severity === 'high';
@@ -576,9 +591,13 @@ function AlertCard({ alert }) {
           <RulePill key={r.rule_id} id={r.rule_id} name={r.name} />
         ))}
       </div>
-      <div className="mt-2 flex flex-wrap items-baseline gap-x-2">
-        <span className="font-mono text-[12px] text-ink-500 dark:text-slate-400">{alert.asin}</span>
-        <span className="text-[13.5px] font-medium text-ink-900 dark:text-slate-100">{names[alert.asin]}</span>
+      <div className="mt-2">
+        <AsinDetailsButton accountId={accountId} asin={alert.asin} marketplaceId={alert.marketplace_id}>
+          <span className="flex flex-wrap items-baseline gap-x-2">
+            <span className="font-mono text-[12px] text-ink-500 dark:text-slate-400">{alert.asin}</span>
+            <span className="text-[13.5px] font-medium text-ink-900 dark:text-slate-100">{names[alert.asin]}</span>
+          </span>
+        </AsinDetailsButton>
       </div>
       <p className="mt-1.5 text-[13.5px] leading-relaxed text-ink-800 dark:text-slate-200">{alert.alert_message}</p>
       <AlertTags tags={alert.tags} />
@@ -631,7 +650,7 @@ function DailyDigest({ account }) {
           </div>
         )}
         {alerts.map((a) => (
-          <AlertCard key={a.asin} alert={a} />
+          <AlertCard key={`${a.asin}-${a.marketplace_id}`} alert={a} accountId={account.account_id} />
         ))}
       </Section>
     </CompanyCard>
@@ -702,7 +721,7 @@ function TrendBadge({ trend }) {
 //   );
 // }
 
-function WeeklyAsinCard({ item }) {
+function WeeklyAsinCard({ item, accountId }) {
   const { names } = useContext(Lookup);
   // The left edge followed the week's severity until 2026-10-30; it follows the trend now.
   // const high = item.severity === 'high';
@@ -713,8 +732,12 @@ function WeeklyAsinCard({ item }) {
     >
       <div className="flex flex-wrap items-center gap-2">
         {/* <SeverityChip severity={item.severity} /> */}
-        <span className="font-mono text-[12px] text-ink-500 dark:text-slate-400">{item.asin}</span>
-        <span className="text-[13.5px] font-medium text-ink-900 dark:text-slate-100">{names[item.asin]}</span>
+        <AsinDetailsButton accountId={accountId} asin={item.asin} marketplaceId={item.marketplace_id}>
+          <span className="flex flex-wrap items-baseline gap-x-2">
+            <span className="font-mono text-[12px] text-ink-500 dark:text-slate-400">{item.asin}</span>
+            <span className="text-[13.5px] font-medium text-ink-900 dark:text-slate-100">{names[item.asin]}</span>
+          </span>
+        </AsinDetailsButton>
         <span className="ml-auto">
           <TrendBadge trend={item.daily_check_trend} />
         </span>
@@ -757,7 +780,7 @@ function WeeklyWeek({ account }) {
         {asins.length === 0 ? (
           <Empty>A quiet week — no alert and nothing over a weekly threshold.</Empty>
         ) : (
-          asins.map((a) => <WeeklyAsinCard key={a.asin} item={a} />)
+          asins.map((a) => <WeeklyAsinCard key={`${a.asin}-${a.marketplace_id}`} item={a} accountId={account.account_id} />)
         )}
       </Section>
     </CompanyCard>
@@ -1427,17 +1450,30 @@ function PdpPanel({ input }) {
 */
 
 // `ruleIds`: the content alerts (A9 / A10) the daily raised on this ASIN.
-function ContentCard({ item, ruleIds }) {
-  const { names } = useContext(Lookup);
+// `onSendToPdp`: opens the PDP agent with this listing's page; the button shows only for a
+// score under 70, a company with a Foundation id, and a listing whose page Amazon shows.
+function ContentCard({ item, ruleIds, accountId, onSendToPdp }) {
+  const { names, accounts, listings } = useContext(Lookup);
   const [open, setOpen] = useState(ruleIds.length > 0);
   const score = item.cdq?.score;
   const dimensions = item.cdq?.dimensions || [];
+  const foundationThreadId = PDP_FOUNDATION_IDS[accountId];
+  const listing = listings[item.asin] || {};
+  // The entry's own marketplace (the daily's answer carries it); the company's when absent.
+  const productUrl = amazonProductUrl(
+    item.asin,
+    item.marketplace_id || listing.marketplaceId || accounts[accountId]?.marketplace,
+  );
+  const showPdp =
+    Boolean(onSendToPdp && foundationThreadId && productUrl) &&
+    canSendToPdp({ score, role: listing.role, listingStatus: listing.listingStatus });
   return (
     <div className="rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+      <div className="flex items-center gap-2 pr-3">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-4 px-4 py-3 text-left"
+        className="flex-1 min-w-0 flex items-center gap-4 px-4 py-3 text-left"
         aria-expanded={open}
       >
         <div
@@ -1464,6 +1500,25 @@ function ContentCard({ item, ruleIds }) {
         </div>
         <span className={`text-ink-400 transition ${open ? 'rotate-90' : ''}`}>›</span>
       </button>
+      <AsinDetailsButton
+        accountId={accountId}
+        asin={item.asin}
+        marketplaceId={item.marketplace_id}
+        className="shrink-0 rounded-lg border border-ink-200 dark:border-slate-700 px-3 py-1.5 text-[12.5px] font-medium text-ink-700 dark:text-slate-300 hover:bg-ink-50 dark:hover:bg-slate-800 transition"
+      >
+        Details
+      </AsinDetailsButton>
+      {showPdp && (
+        <button
+          type="button"
+          onClick={() => onSendToPdp({ productUrl, foundationThreadId, asin: item.asin })}
+          title={`Open the PDP agent on ${productUrl}`}
+          className="shrink-0 rounded-lg border border-brand-300 dark:border-brand-500/40 bg-white dark:bg-slate-900 px-3 py-1.5 text-[12.5px] font-medium text-brand-700 dark:text-brand-400 hover:bg-brand-50 dark:hover:bg-brand-500/10 transition"
+        >
+          Send to PDP
+        </button>
+      )}
+      </div>
       {open && (
         <div className="border-t border-ink-100 dark:border-slate-800 px-4 py-3 space-y-4 text-[13px]">
           <div className="md:hidden">
@@ -1471,42 +1526,9 @@ function ContentCard({ item, ruleIds }) {
           </div>
           {/* Until 2026-10-30 this listed only the checks that lost points, each with who
               scored it and why; the answer now carries each dimension with its
-              sub-attributes, weight and points. */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead>
-                <tr className="text-[11px] font-semibold uppercase tracking-wide text-ink-500 dark:text-slate-400">
-                  <th className="py-1.5 pr-3 font-semibold">Dimension / sub-attribute</th>
-                  <th className="py-1.5 pr-3 font-semibold text-right">Weight</th>
-                  <th className="py-1.5 font-semibold text-right">Points</th>
-                </tr>
-              </thead>
-              {dimensions.map((d) => (
-                <tbody key={d.dimension} className="border-t border-ink-200 dark:border-slate-700">
-                  <tr className="font-semibold text-ink-900 dark:text-slate-100">
-                    <td className="pt-2 pb-1 pr-3">{d.dimension}</td>
-                    <td className="pt-2 pb-1 pr-3 text-right tabular-nums">{points(d.weight)}</td>
-                    <td className="pt-2 pb-1 text-right tabular-nums">{points(d.points)}</td>
-                  </tr>
-                  {(d.sub_attributes || []).map((s) => {
-                    const short = isNone(s.points) || s.points < s.weight;
-                    return (
-                      <tr key={s.sub_attribute} className="text-ink-700 dark:text-slate-300">
-                        <td className="py-1 pr-3 pl-4">{s.sub_attribute}</td>
-                        <td className="py-1 pr-3 text-right tabular-nums">{points(s.weight)}</td>
-                        <td
-                          className={`py-1 text-right tabular-nums ${short ? 'font-semibold text-rose-700 dark:text-rose-300' : ''}`}
-                          title={isNone(s.points) ? 'Not scored — the judgement is missing.' : undefined}
-                        >
-                          {points(s.points)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              ))}
-            </table>
-          </div>
+              sub-attributes, weight and points. The table moved to `CdqTable` (2026-11-02)
+              so the ASIN details dialog shows the same one. */}
+          <CdqTable dimensions={dimensions} />
           {/* The PDP hand-off is later work (2026-10-29): {item.pdp_input && <PdpPanel input={item.pdp_input} />} */}
         </div>
       )}
@@ -1514,7 +1536,7 @@ function ContentCard({ item, ruleIds }) {
   );
 }
 
-function ContentCompany({ account }) {
+function ContentCompany({ account, onSendToPdp }) {
   const content = account.content || [];
   const contentRules = {};
   for (const a of account.alerts || []) {
@@ -1539,7 +1561,13 @@ function ContentCompany({ account }) {
       <div className="mt-4 space-y-2">
         {content.length === 0 && <Empty>No listing was scored.</Empty>}
         {content.map((c) => (
-          <ContentCard key={c.asin} item={c} ruleIds={contentRules[c.asin] || []} />
+          <ContentCard
+            key={c.asin}
+            item={c}
+            ruleIds={contentRules[c.asin] || []}
+            accountId={account.account_id}
+            onSendToPdp={onSendToPdp}
+          />
         ))}
       </div>
     </CompanyCard>
@@ -1548,13 +1576,24 @@ function ContentCompany({ account }) {
 
 // ── tab 4: ASIN data (the preview) ──────────────────────────────────────────────
 
-function Th({ children, right }) {
+// `hint`: what the column is and where it comes from, shown on hover.
+function Th({ children, right, hint }) {
   return (
-    <th className={`px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-ink-500 dark:text-slate-400 whitespace-nowrap ${right ? 'text-right' : 'text-left'}`}>
+    <th
+      title={hint}
+      className={`px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-ink-500 dark:text-slate-400 whitespace-nowrap ${right ? 'text-right' : 'text-left'} ${hint ? 'cursor-help' : ''}`}
+    >
       {children}
     </th>
   );
 }
+
+// What the two renamed columns are and where they come from (the spec's snapshot row, §4).
+const COLUMN_HINTS = {
+  units: 'How many units shoppers ordered on Amazon that day (Amazon sales report, SP-API).',
+  ourStock:
+    "Units in our own warehouse, Rebelution Batavia (D365 location REBBV), and units on the way in. 'manual' means the count is typed in by hand, so it never fires an alert on its own.",
+};
 
 function Td({ children, right, mono, tone }) {
   return (
@@ -1617,7 +1656,7 @@ function latestRows(company) {
     .map((l) => ({ asin: l.asin, product_name: l.product_name, channels: l.channels, row: latest[l.asin] }));
 }
 
-function RawTable({ items, findings, ran }) {
+function RawTable({ items, findings, ran, accountId }) {
   return (
     <table className="w-full text-[12.5px]">
       <thead className="bg-ink-50 dark:bg-slate-900/60">
@@ -1627,7 +1666,8 @@ function RawTable({ items, findings, ran }) {
           <Th>Run alerts</Th>
           <Th right>Content</Th>
           <Th right>Revenue</Th>
-          <Th right>Units</Th>
+          {/* "Units" and "Batavia" until 2026-11-02 (the user's call), with a hover hint. */}
+          <Th right hint={COLUMN_HINTS.units}>Units ordered</Th>
           <Th right>Sessions</Th>
           <Th right>PO $</Th>
           <Th>Buy box</Th>
@@ -1635,7 +1675,7 @@ function RawTable({ items, findings, ran }) {
           <Th>Listing</Th>
           <Th right>Price / MF</Th>
           <Th right>Amazon stock</Th>
-          <Th right>Batavia</Th>
+          <Th right hint={COLUMN_HINTS.ourStock}>Batavia on hand (D365)</Th>
         </tr>
       </thead>
       <tbody className="divide-y divide-ink-100 dark:divide-slate-800">
@@ -1644,10 +1684,12 @@ function RawTable({ items, findings, ran }) {
           return (
             <tr key={asin}>
               <Td>
-                <span className="block max-w-[260px] truncate text-ink-900 dark:text-slate-100" title={product_name}>
-                  {product_name}
-                </span>
-                <span className="font-mono text-[11.5px] text-ink-500 dark:text-slate-400">{asin}</span>
+                <AsinDetailsButton accountId={accountId} asin={asin} marketplaceId={r.marketplace_id}>
+                  <span className="block max-w-[260px] truncate text-ink-900 dark:text-slate-100" title={product_name}>
+                    {product_name}
+                  </span>
+                  <span className="font-mono text-[11.5px] text-ink-500 dark:text-slate-400">{asin}</span>
+                </AsinDetailsButton>
               </Td>
               <Td>{channelsText(channels)}</Td>
               <RunCells finding={findings[asin]} ran={ran} />
@@ -1720,7 +1762,7 @@ function DataView({ data, result }) {
               {items.length === 0 ? (
                 <div className="px-5 py-4 text-[13px] text-ink-500 dark:text-slate-400">No ASIN with an alert.</div>
               ) : (
-                <RawTable items={items} findings={accountFindings} ran={ran} />
+                <RawTable items={items} findings={accountFindings} ran={ran} accountId={accountId} />
               )}
             </div>
           </div>
@@ -1874,6 +1916,791 @@ function DataView({ run, preview, result, marketplaces }) {
 }
 */
 
+// ── the ASIN details dialog ─────────────────────────────────────────────────────
+// One listing (`asin` + `marketplace_id` on one company) in full: the last daily and
+// weekly answers for it, its 14 days of raw figures drawn as charts, its content score
+// and what its listing carries. Opened from every tab through `AsinDetailsButton`.
+
+// The content score table, every dimension with its sub-attributes. Shared by the
+// CDQ score tab's cards and the dialog.
+function CdqTable({ dimensions }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left">
+        <thead>
+          <tr className="text-[11px] font-semibold uppercase tracking-wide text-ink-500 dark:text-slate-400">
+            <th className="py-1.5 pr-3 font-semibold">Dimension / sub-attribute</th>
+            <th className="py-1.5 pr-3 font-semibold text-right">Weight</th>
+            <th className="py-1.5 font-semibold text-right">Points</th>
+          </tr>
+        </thead>
+        {dimensions.map((d) => (
+          <tbody key={d.dimension} className="border-t border-ink-200 dark:border-slate-700">
+            <tr className="font-semibold text-ink-900 dark:text-slate-100">
+              <td className="pt-2 pb-1 pr-3">{d.dimension}</td>
+              <td className="pt-2 pb-1 pr-3 text-right tabular-nums">{points(d.weight)}</td>
+              <td className="pt-2 pb-1 text-right tabular-nums">{points(d.points)}</td>
+            </tr>
+            {(d.sub_attributes || []).map((s) => {
+              const short = isNone(s.points) || s.points < s.weight;
+              return (
+                <tr key={s.sub_attribute} className="text-ink-700 dark:text-slate-300">
+                  <td className="py-1 pr-3 pl-4">{s.sub_attribute}</td>
+                  <td className="py-1 pr-3 text-right tabular-nums">{points(s.weight)}</td>
+                  <td
+                    className={`py-1 text-right tabular-nums ${short ? 'font-semibold text-rose-700 dark:text-rose-300' : ''}`}
+                    title={isNone(s.points) ? 'Not scored — the judgement is missing.' : undefined}
+                  >
+                    {points(s.points)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        ))}
+      </table>
+    </div>
+  );
+}
+
+// Opens the dialog on one listing; `children` is what the button shows.
+function AsinDetailsButton({ accountId, asin, marketplaceId, children, className }) {
+  const { openDetails } = useContext(Lookup);
+  if (!openDetails) return children || null;
+  return (
+    <button
+      type="button"
+      onClick={() => openDetails({ accountId, asin, marketplaceId })}
+      title="Open this ASIN's details"
+      className={
+        className ||
+        'text-left rounded hover:underline decoration-ink-300 dark:decoration-slate-600 underline-offset-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500'
+      }
+    >
+      {children}
+    </button>
+  );
+}
+
+function sumOf(rows, key) {
+  const values = rows.map((r) => r[key]).filter((v) => !isNone(v));
+  return values.length ? values.reduce((a, b) => a + b, 0) : null;
+}
+
+function changePct(now, before) {
+  if (isNone(now) || isNone(before) || before === 0) return null;
+  return ((now - before) / before) * 100;
+}
+
+// A line over the days, one series, with a crosshair on hover and the hovered day's
+// value in the caption. `reference` is a second, dashed grey line labelled at its end
+// (the masterfile price) — a yardstick, not a series. `zero` starts the scale at 0.
+function DayChart({ title, rows, field, format, reference, referenceLabel, zero = true, note }) {
+  const [hover, setHover] = useState(null);
+  const W = 320;
+  const H = 120;
+  const pad = { l: 8, r: 8, t: 12, b: 20 };
+  const values = rows.map((r) => r[field]);
+  const refs = reference ? rows.map((r) => r[reference]) : [];
+  const known = [...values, ...refs].filter((v) => !isNone(v));
+  if (!known.length) {
+    return (
+      <div className="rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2.5">
+        <div className="text-[12px] font-medium text-ink-700 dark:text-slate-300">{title}</div>
+        <div className="mt-2 text-[12px] text-ink-400 dark:text-slate-500">No figures for these days.</div>
+      </div>
+    );
+  }
+  let lo = zero ? 0 : Math.min(...known);
+  let hi = Math.max(...known);
+  if (hi === lo) {
+    hi += hi === 0 ? 1 : Math.abs(hi) * 0.1;
+    if (!zero) lo -= Math.abs(lo) * 0.1;
+  } else if (!zero) {
+    const spread = hi - lo;
+    lo -= spread * 0.15;
+    hi += spread * 0.15;
+  }
+  const x = (i) => pad.l + (rows.length === 1 ? 0 : (i * (W - pad.l - pad.r)) / (rows.length - 1));
+  const y = (v) => pad.t + (1 - (v - lo) / (hi - lo)) * (H - pad.t - pad.b);
+  // A missing day breaks the line rather than being drawn as zero.
+  const path = (list) =>
+    list
+      .map((v, i) => (isNone(v) ? null : `${i === 0 || isNone(list[i - 1]) ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`))
+      .filter(Boolean)
+      .join(' ');
+  const last = values.length - 1;
+  const lastRef = refs.length ? refs[refs.length - 1] : null;
+
+  function onMove(e) {
+    const box = e.currentTarget.getBoundingClientRect();
+    const px = ((e.clientX - box.left) / box.width) * W;
+    const i = Math.round(((px - pad.l) / (W - pad.l - pad.r)) * (rows.length - 1));
+    setHover(Math.max(0, Math.min(rows.length - 1, i)));
+  }
+
+  const shown = hover ?? last;
+  return (
+    <figure className="rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 pt-2.5 pb-1.5">
+      <figcaption className="flex items-baseline gap-2">
+        <span className="text-[12px] font-medium text-ink-700 dark:text-slate-300">{title}</span>
+        <span className="ml-auto text-[13px] font-semibold tabular-nums text-ink-900 dark:text-slate-100">
+          {format(values[shown])}
+        </span>
+        <span className="text-[11px] text-ink-400 dark:text-slate-500">{dayLabel(rows[shown]?.snapshot_date, false)}</span>
+      </figcaption>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="mt-1 w-full h-auto text-ink-500 dark:text-slate-400 select-none"
+        role="img"
+        aria-label={`${title} over ${rows.length} days, from ${format(values[0])} to ${format(values[last])}`}
+        onMouseMove={onMove}
+        onMouseLeave={() => setHover(null)}
+      >
+        <line x1={pad.l} x2={W - pad.r} y1={y(lo)} y2={y(lo)} className="stroke-ink-200 dark:stroke-slate-700" strokeWidth="1" />
+        <line x1={pad.l} x2={W - pad.r} y1={y(hi)} y2={y(hi)} className="stroke-ink-100 dark:stroke-slate-800" strokeWidth="1" />
+        {reference && (
+          <path d={path(refs)} fill="none" className="stroke-ink-400 dark:stroke-slate-500" strokeWidth="1.5" strokeDasharray="4 3" />
+        )}
+        <path d={path(values)} fill="none" className="stroke-brand-500" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+        {hover !== null && (
+          <line x1={x(hover)} x2={x(hover)} y1={pad.t} y2={H - pad.b} className="stroke-ink-300 dark:stroke-slate-600" strokeWidth="1" />
+        )}
+        {!isNone(values[shown]) && (
+          <circle cx={x(shown)} cy={y(values[shown])} r="4" className="fill-brand-500 stroke-white dark:stroke-slate-900" strokeWidth="2" />
+        )}
+        <text x={pad.l} y={H - 5} fontSize="10" fill="currentColor">
+          {dayLabel(rows[0]?.snapshot_date, false)}
+        </text>
+        <text x={W - pad.r} y={H - 5} fontSize="10" fill="currentColor" textAnchor="end">
+          {dayLabel(rows[last]?.snapshot_date, false)}
+        </text>
+        <text x={pad.l} y={y(hi) - 3} fontSize="9.5" fill="currentColor">
+          {format(hi)}
+        </text>
+        {reference && !isNone(lastRef) && (
+          <text x={W - pad.r} y={y(lastRef) - 4} fontSize="9.5" fill="currentColor" textAnchor="end">
+            {referenceLabel}
+          </text>
+        )}
+        <rect x="0" y="0" width={W} height={H} fill="transparent" />
+      </svg>
+      {reference && (
+        <div className="text-[11px] tabular-nums text-ink-500 dark:text-slate-400">
+          {referenceLabel} (dashed): {format(refs[shown])}
+        </div>
+      )}
+      {note && <div className="text-[11px] text-ink-400 dark:text-slate-500">{note}</div>}
+    </figure>
+  );
+}
+
+// One square per day: green when the state is fine, red when not, grey with no data.
+// The day's value shows on hover and today's in words, so colour is never the only signal.
+function DayStrip({ title, rows, good, label }) {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="w-[120px] shrink-0 text-[12px] text-ink-600 dark:text-slate-300">{title}</div>
+      <div className="flex gap-[2px]">
+        {rows.map((r) => {
+          const ok = good(r);
+          return (
+            <span
+              key={r.snapshot_date}
+              title={`${dayLabel(r.snapshot_date, false)} · ${label(r)}`}
+              className={`h-5 w-5 rounded ${ok === null ? 'bg-ink-100 dark:bg-slate-800' : ok ? 'bg-brand-500' : 'bg-rose-500'}`}
+            />
+          );
+        })}
+      </div>
+      <div className="min-w-0 text-[11.5px] text-ink-500 dark:text-slate-400 truncate">
+        today: <span className="font-medium text-ink-800 dark:text-slate-200">{label(rows[rows.length - 1])}</span>
+      </div>
+    </div>
+  );
+}
+
+function DialogSection({ title, children, aside }) {
+  return (
+    <section className="mt-6">
+      <div className="flex items-baseline gap-2">
+        <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-500 dark:text-slate-400">{title}</h3>
+        {aside && <span className="text-[12px] text-ink-400 dark:text-slate-500">{aside}</span>}
+      </div>
+      <div className="mt-2">{children}</div>
+    </section>
+  );
+}
+
+function Fact({ label, children }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-[11px] uppercase tracking-wide text-ink-400 dark:text-slate-500">{label}</dt>
+      <dd className="text-[13px] text-ink-800 dark:text-slate-200 break-words">{children ?? NONE}</dd>
+    </div>
+  );
+}
+
+// `target`: { accountId, asin, marketplaceId }. `data`: the raw dummy data; `daily` and
+// `weekly`: the last runs' answers (either may be missing). `onOpen` moves the dialog
+// to another listing (a variation sibling).
+function AsinDetailDialog({ target, data, daily, weekly, onClose, onOpen }) {
+  const closeRef = useRef(null);
+  const [image, setImage] = useState(0);
+  const [showDays, setShowDays] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && onClose();
+    document.addEventListener('keydown', onKey);
+    closeRef.current?.focus();
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    setImage(0);
+    setShowDays(false);
+  }, [target.asin, target.marketplaceId]);
+
+  const { accountId, asin } = target;
+  const company = data?.accounts.find((c) => c.account.account_id === accountId);
+  const listing = company?.listings.find(
+    (l) => l.asin === asin && (!target.marketplaceId || l.marketplace_id === target.marketplaceId),
+  );
+  const marketplaceId = target.marketplaceId || listing?.marketplace_id;
+  // An answer entry or a row of this listing: the ASIN on this marketplace.
+  const sameListing = (x) => x.asin === asin && (!marketplaceId || !x.marketplace_id || x.marketplace_id === marketplaceId);
+  const rows = (company?.snapshots || [])
+    .filter(sameListing)
+    .sort((a, b) => (a.snapshot_date < b.snapshot_date ? -1 : 1));
+  const today = rows[rows.length - 1];
+  const pickAccount = (run) => run?.accounts?.find((a) => a.account_id === accountId);
+  const dailyAccount = pickAccount(daily);
+  const weeklyAccount = pickAccount(weekly);
+  const alert = dailyAccount?.alerts?.find(sameListing);
+  const content = dailyAccount?.content?.find(sameListing);
+  const week = weeklyAccount?.asins?.find(sameListing);
+  const score = content?.cdq?.score;
+  const productUrl = amazonProductUrl(asin, marketplaceId || company?.account.marketplace);
+  const site = productUrl ? new URL(productUrl).host.replace(/^www\./, '') : null;
+  const images = listing?.images || [];
+  const oneP = (listing?.channels || company?.account.channels || []).includes('1P');
+  const knownAsins = new Set((company?.listings || []).map((l) => l.asin));
+
+  // The last 7 days against the 7 before them.
+  const last7 = rows.slice(-7);
+  const prev7 = rows.slice(-14, -7);
+  const figures = [
+    { label: 'Revenue 7d', key: 'ordered_revenue', fmt: (v) => money(v) },
+    { label: 'Units 7d', key: 'ordered_units', fmt: num },
+    { label: 'Sessions 7d', key: 'sessions', fmt: num },
+    oneP && { label: 'PO $ 7d', key: 'po_dollars', fmt: (v) => money(v) },
+  ]
+    .filter(Boolean)
+    .map((f) => ({ ...f, now: sumOf(last7, f.key), before: prev7.length ? sumOf(prev7, f.key) : null }));
+  const units7 = sumOf(last7, 'ordered_units');
+  const sessions7 = sumOf(last7, 'sessions');
+  const conversion = units7 !== null && sessions7 ? (units7 / sessions7) * 100 : null;
+  const dailyUnits = units7 !== null && last7.length ? units7 / last7.length : null;
+  // Days of cover from Amazon's on-hand at the last 7 days' daily sales rate.
+  const cover = today && dailyUnits ? today.amazon_on_hand / dailyUnits : null;
+  const priceOff = (r) =>
+    !isNone(r.amazon_list_price) && !isNone(r.masterfile_list_price) && r.amazon_list_price !== r.masterfile_list_price;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink-900/50 dark:bg-black/60 p-4 md:p-8"
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`ASIN ${asin} details`}
+        className="relative w-full max-w-[1100px] rounded-2xl border border-ink-200 dark:border-slate-800 bg-ink-50 dark:bg-slate-950 shadow-2xl"
+      >
+        <div className="sticky top-0 z-10 flex items-start gap-4 rounded-t-2xl border-b border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-4">
+          {images[0] && (
+            <img
+              src={images[0].url}
+              alt=""
+              className="h-14 w-14 shrink-0 rounded-lg border border-ink-200 dark:border-slate-700 bg-white object-contain"
+            />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="text-[16px] font-semibold leading-snug text-ink-900 dark:text-slate-100">
+              {listing?.product_name || asin}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-ink-500 dark:text-slate-400">
+              <span className="font-mono">{asin}</span>
+              {listing?.sku && <span>SKU {listing.sku}</span>}
+              <span>· {company?.account.name || accountId}</span>
+              {site && (
+                <span className="rounded-full bg-ink-100 dark:bg-slate-800 px-2 py-0.5 font-semibold text-ink-600 dark:text-slate-300">
+                  {site}
+                </span>
+              )}
+              {listing?.channels?.length > 0 && (
+                <span className="rounded-full bg-brand-50 dark:bg-brand-500/15 px-2 py-0.5 font-semibold text-brand-700 dark:text-brand-300">
+                  {listing.channels.map((c) => CHANNEL_NAMES[c] || c).join(' + ')}
+                </span>
+              )}
+              {productUrl && (
+                <a href={productUrl} target="_blank" rel="noreferrer" className="text-brand-700 dark:text-brand-400 hover:underline">
+                  Open on Amazon ↗
+                </a>
+              )}
+            </div>
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="shrink-0 rounded-lg px-2.5 py-1 text-[18px] leading-none text-ink-500 dark:text-slate-400 hover:bg-ink-100 dark:hover:bg-slate-800"
+          >
+            ×
+          </button>
+        </div>
+
+        <div className="px-6 pb-6">
+          {!listing && !rows.length && (
+            <div className="mt-6">
+              <Empty>This ASIN is not in the data.</Empty>
+            </div>
+          )}
+
+          {today && (
+            <div className="mt-5 grid grid-cols-2 md:grid-cols-6 gap-2">
+              <Tile
+                label="Content score"
+                value={isNone(score) ? NONE : Math.round(score)}
+                tone={content ? scoreText(score) : MUTED}
+                sub={content ? 'of 100 · last daily run' : 'run the daily check'}
+              />
+              <Tile
+                label="Buy box"
+                value={HOLDER_TEXT[today.buy_box_holder] || today.buy_box_holder}
+                tone={holdsBuyBox(today.buy_box_holder) ? undefined : BAD}
+                sub={`${money(today.buy_box_price, 2)} · ${isNone(today.featured_offer_pct) ? NONE : `${round1(today.featured_offer_pct)}%`} featured`}
+              />
+              <Tile
+                label="Listing"
+                value={today.listing_status}
+                tone={today.listing_status === 'active' ? undefined : BAD}
+                sub={today.suppression_reasons?.length ? today.suppression_reasons.join(', ') : 'no suppression'}
+              />
+              <Tile
+                label="Prime"
+                value={isNone(today.prime_eligible) ? NONE : today.prime_eligible ? 'yes' : 'no'}
+                tone={today.prime_eligible === false ? BAD : undefined}
+              />
+              <Tile
+                label="Price"
+                value={money(today.amazon_list_price, 2)}
+                tone={priceOff(today) ? BAD : undefined}
+                sub={`masterfile ${money(today.masterfile_list_price, 2)}`}
+              />
+              <Tile
+                label="Amazon stock"
+                value={num(today.amazon_on_hand)}
+                tone={!isNone(cover) && cover < 10 ? BAD : undefined}
+                sub={`${isNone(cover) ? NONE : `${round1(cover)}d`} cover · +${num(today.amazon_inbound)} in`}
+              />
+            </div>
+          )}
+
+          <DialogSection title="Last daily check" aside={daily?.date ? dayLabel(daily.date) : undefined}>
+            {!dailyAccount ? (
+              <Empty>No daily run for this company yet.</Empty>
+            ) : alert ? (
+              <div className="rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <SeverityChip severity={alert.rules[0]?.severity} />
+                  {alert.rules.map((r) => (
+                    <RulePill key={r.rule_id} id={r.rule_id} name={r.name} />
+                  ))}
+                </div>
+                <p className="mt-2 text-[13.5px] leading-relaxed text-ink-800 dark:text-slate-200">{alert.alert_message}</p>
+                <AlertTags tags={alert.tags} />
+                {alert.check_first && (
+                  <p className="mt-2.5 text-[13.5px] leading-relaxed text-ink-600 dark:text-slate-300">
+                    <span className="font-semibold text-ink-900 dark:text-slate-100">Check first:</span> {alert.check_first}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-[13.5px] text-ink-700 dark:text-slate-300">
+                <IconCheck width={16} height={16} className="mt-0.5 shrink-0 text-brand-600 dark:text-brand-400" />
+                No alert fired on this ASIN.
+              </div>
+            )}
+          </DialogSection>
+
+          <DialogSection title="Last weekly" aside={weekly?.date ? dayLabel(weekly.date) : undefined}>
+            {!weeklyAccount ? (
+              <Empty>No weekly run for this company yet.</Empty>
+            ) : week ? (
+              <div className="rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+                <TrendBadge trend={week.daily_check_trend} />
+                {week.summary && (
+                  <div className="md mt-2.5 overflow-x-auto text-[13.5px]">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{week.summary}</ReactMarkdown>
+                  </div>
+                )}
+                <ul className="mt-2.5 flex flex-wrap gap-1.5">
+                  {week.reasons.map((r) => (
+                    <li key={r} className="rounded-md bg-ink-100 dark:bg-slate-800 px-2 py-0.5 text-[12px] text-ink-600 dark:text-slate-300">
+                      {r}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <Empty>A quiet week for this ASIN — the weekly did not pick it.</Empty>
+            )}
+          </DialogSection>
+
+          {rows.length > 0 && (
+            <DialogSection
+              title={`The last ${rows.length} days`}
+              aside={`${dayLabel(rows[0].snapshot_date, false)} – ${dayLabel(today.snapshot_date)} · raw data`}
+            >
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                {figures.map((f) => {
+                  const change = changePct(f.now, f.before);
+                  return (
+                    <Tile
+                      key={f.label}
+                      label={f.label}
+                      value={f.fmt(f.now)}
+                      sub={
+                        <span className={pctTone(change)}>
+                          {pct(change)} vs {f.fmt(f.before)}
+                        </span>
+                      }
+                    />
+                  );
+                })}
+                <Tile label="Conversion 7d" value={isNone(conversion) ? NONE : `${round1(conversion)}%`} sub="units per session" />
+              </div>
+
+              <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-2">
+                <DayChart title="Revenue" rows={rows} field="ordered_revenue" format={(v) => money(v)} />
+                <DayChart title="Units ordered" rows={rows} field="ordered_units" format={num} />
+                <DayChart title="Sessions" rows={rows} field="sessions" format={num} />
+                <DayChart
+                  title="Featured offer"
+                  rows={rows}
+                  field="featured_offer_pct"
+                  format={(v) => (isNone(v) ? NONE : `${round1(v)}%`)}
+                />
+                <DayChart
+                  title="Amazon list price"
+                  rows={rows}
+                  field="amazon_list_price"
+                  reference="masterfile_list_price"
+                  referenceLabel="masterfile"
+                  format={(v) => money(v, 2)}
+                  zero={false}
+                />
+                <DayChart title="Buy box price" rows={rows} field="buy_box_price" format={(v) => money(v, 2)} zero={false} />
+                <DayChart title="Amazon on hand" rows={rows} field="amazon_on_hand" format={num} />
+                <DayChart
+                  title="Batavia on hand (D365)"
+                  rows={rows}
+                  field="internal_on_hand"
+                  format={num}
+                  note={today?.internal_on_hand_confidence === 'manual' ? 'Entered by hand — shown, never alerts on its own.' : undefined}
+                />
+                {oneP && <DayChart title="PO $" rows={rows} field="po_dollars" format={(v) => money(v)} />}
+              </div>
+
+              <div className="mt-3 space-y-2 rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3">
+                <DayStrip
+                  title="Buy box is ours"
+                  rows={rows}
+                  good={(r) => (isNone(r.buy_box_holder) ? null : holdsBuyBox(r.buy_box_holder))}
+                  label={(r) => HOLDER_TEXT[r.buy_box_holder] || r.buy_box_holder || NONE}
+                />
+                <DayStrip
+                  title="Prime"
+                  rows={rows}
+                  good={(r) => (isNone(r.prime_eligible) ? null : r.prime_eligible)}
+                  label={(r) => (isNone(r.prime_eligible) ? NONE : r.prime_eligible ? 'eligible' : 'not eligible')}
+                />
+                <DayStrip
+                  title="Listing active"
+                  rows={rows}
+                  good={(r) => (isNone(r.listing_status) ? null : r.listing_status === 'active')}
+                  label={(r) => r.listing_status || NONE}
+                />
+                <DayStrip
+                  title="Price = masterfile"
+                  rows={rows}
+                  good={(r) => (isNone(r.amazon_list_price) || isNone(r.masterfile_list_price) ? null : !priceOff(r))}
+                  label={(r) => `${money(r.amazon_list_price, 2)} / ${money(r.masterfile_list_price, 2)}`}
+                />
+                <div className="flex flex-wrap gap-4 pt-1 text-[11px] text-ink-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-sm bg-brand-500" /> fine
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-sm bg-rose-500" /> not fine
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-sm bg-ink-100 dark:bg-slate-800" /> no data
+                  </span>
+                  <span>Hover a day for its value.</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowDays((v) => !v)}
+                className="mt-3 text-[12.5px] font-medium text-brand-700 dark:text-brand-400 hover:underline"
+                aria-expanded={showDays}
+              >
+                {showDays ? 'Hide' : 'Show'} every day as a table
+              </button>
+              {showDays && (
+                <div className="mt-2 overflow-x-auto rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <table className="w-full text-[12.5px]">
+                    <thead className="bg-ink-50 dark:bg-slate-900/60">
+                      <tr>
+                        <Th>Day</Th>
+                        <Th right>Revenue</Th>
+                        <Th right hint={COLUMN_HINTS.units}>Units ordered</Th>
+                        <Th right>Sessions</Th>
+                        <Th right>Featured</Th>
+                        <Th>Buy box</Th>
+                        <Th right>Price / MF</Th>
+                        <Th>Prime</Th>
+                        <Th>Listing</Th>
+                        <Th right>Amazon stock</Th>
+                        <Th right hint={COLUMN_HINTS.ourStock}>Batavia on hand (D365)</Th>
+                        {oneP && <Th right>PO $</Th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-ink-100 dark:divide-slate-800">
+                      {[...rows].reverse().map((r) => (
+                        <tr key={r.snapshot_date}>
+                          <Td>{dayLabel(r.snapshot_date, false)}</Td>
+                          <Td right>{money(r.ordered_revenue, 2)}</Td>
+                          <Td right>{num(r.ordered_units)}</Td>
+                          <Td right>{num(r.sessions)}</Td>
+                          <Td right>{isNone(r.featured_offer_pct) ? NONE : `${round1(r.featured_offer_pct)}%`}</Td>
+                          <Td tone={holdsBuyBox(r.buy_box_holder) ? undefined : BAD}>
+                            {HOLDER_TEXT[r.buy_box_holder] || r.buy_box_holder} · {money(r.buy_box_price, 2)}
+                          </Td>
+                          <Td right tone={priceOff(r) ? BAD : undefined}>
+                            {money(r.amazon_list_price, 2)} / {money(r.masterfile_list_price, 2)}
+                          </Td>
+                          <Td tone={r.prime_eligible === false ? BAD : undefined}>
+                            {isNone(r.prime_eligible) ? NONE : r.prime_eligible ? 'yes' : 'no'}
+                          </Td>
+                          <Td tone={r.listing_status === 'active' ? undefined : BAD}>{r.listing_status}</Td>
+                          <Td right>
+                            {num(r.amazon_on_hand)} <span className={MUTED}>+{num(r.amazon_inbound)}</span>
+                          </Td>
+                          <Td right>
+                            {num(r.internal_on_hand)} <span className={MUTED}>+{num(r.internal_inbound)}</span>
+                          </Td>
+                          {oneP && <Td right>{money(r.po_dollars)}</Td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </DialogSection>
+          )}
+
+          <DialogSection title="Content score (CDQ)" aside={content ? 'from the last daily run' : undefined}>
+            {content ? (
+              <div className="space-y-4 rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-[13px]">
+                <div className="flex items-center gap-4">
+                  <div
+                    className={`grid h-14 w-14 shrink-0 place-items-center rounded-full border-2 text-[17px] font-semibold tabular-nums ${scoreRing(score)}`}
+                  >
+                    {isNone(score) ? NONE : Math.round(score)}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <DimensionBars dimensions={content.cdq?.dimensions || []} />
+                  </div>
+                </div>
+                <CdqTable dimensions={content.cdq?.dimensions || []} />
+              </div>
+            ) : (
+              <Empty>Run the daily check to score this listing's content.</Empty>
+            )}
+          </DialogSection>
+
+          {listing && (
+            <DialogSection title="The listing" aside={listing.a_plus_status ? `A+ ${listing.a_plus_status.toLowerCase()}` : undefined}>
+              <div className="grid grid-cols-1 gap-4 rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 md:grid-cols-[300px_1fr]">
+                <div>
+                  {images.length > 0 ? (
+                    <>
+                      <a href={images[image]?.url} target="_blank" rel="noreferrer" title="Open full size">
+                        <img
+                          src={images[image]?.url}
+                          alt={`${images[image]?.variant} image`}
+                          className="aspect-square w-full rounded-lg border border-ink-200 dark:border-slate-700 bg-white object-contain"
+                        />
+                      </a>
+                      <div className="mt-2 grid grid-cols-5 gap-1.5">
+                        {images.map((im, i) => (
+                          <button
+                            key={`${im.variant}-${i}`}
+                            type="button"
+                            onClick={() => setImage(i)}
+                            title={`${im.variant}${im.width ? ` · ${im.width}×${im.height}px` : ''}`}
+                            className={`rounded-md border bg-white p-0.5 ${
+                              i === image ? 'border-brand-500 ring-1 ring-brand-500' : 'border-ink-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <img src={im.url} alt={im.variant} className="aspect-square w-full object-contain" />
+                          </button>
+                        ))}
+                      </div>
+                      <div className="mt-1 text-[11px] text-ink-400 dark:text-slate-500">
+                        {images.length} image{images.length === 1 ? '' : 's'} · {images[image]?.variant}
+                        {images[image]?.width ? ` · ${images[image].width}×${images[image].height}px` : ''}
+                      </div>
+                    </>
+                  ) : (
+                    <Empty>No images on the listing.</Empty>
+                  )}
+                </div>
+                <div className="min-w-0 space-y-3 text-[13px]">
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wide text-ink-400 dark:text-slate-500">
+                      Title <span className="normal-case tracking-normal">· {(listing.title || '').length} characters</span>
+                    </div>
+                    <div className="text-[14px] font-medium text-ink-900 dark:text-slate-100">{listing.title || NONE}</div>
+                    {listing.submitted?.title && listing.submitted.title !== listing.title && (
+                      <div className="mt-1 text-[12px] text-rose-700 dark:text-rose-300">
+                        We submitted a different title: “{listing.submitted.title}”
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wide text-ink-400 dark:text-slate-500">
+                      Bullets <span className="normal-case tracking-normal">· {listing.bullets.length}</span>
+                    </div>
+                    {listing.bullets.length ? (
+                      <ul className="mt-1 list-disc space-y-1 pl-5 text-ink-700 dark:text-slate-300">
+                        {listing.bullets.map((b, i) => (
+                          <li key={i}>{b}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className={MUTED}>No bullets.</div>
+                    )}
+                    {listing.submitted?.bullets?.length > 0 &&
+                      listing.submitted.bullets.join('\n') !== listing.bullets.join('\n') && (
+                        <div className="mt-1 text-[12px] text-rose-700 dark:text-rose-300">
+                          Amazon shows different bullets from the {listing.submitted.bullets.length} we submitted.
+                        </div>
+                      )}
+                  </div>
+                  {listing.description && (
+                    <details>
+                      <summary className="cursor-pointer text-[11px] uppercase tracking-wide text-ink-400 dark:text-slate-500">
+                        Description · {listing.description.length} characters
+                      </summary>
+                      <p className="mt-1 whitespace-pre-line text-ink-700 dark:text-slate-300">{listing.description}</p>
+                    </details>
+                  )}
+                  <dl className="grid grid-cols-2 gap-3 border-t border-ink-100 dark:border-slate-800 pt-3 md:grid-cols-3">
+                    <Fact label="Brand">{listing.brand}</Fact>
+                    <Fact label="Product type">{listing.product_type}</Fact>
+                    <Fact label="Category">{listing.browse_path?.length ? listing.browse_path.join(' › ') : null}</Fact>
+                    <Fact label="UPC">{listing.upc}</Fact>
+                    <Fact label="Model number">{listing.model_number}</Fact>
+                    <Fact label="Part number">{listing.part_number}</Fact>
+                    {(listing.size_attributes || []).map((s) => (
+                      <Fact key={s.name} label={s.name.replace(/_/g, ' ')}>
+                        {s.value}
+                      </Fact>
+                    ))}
+                  </dl>
+                </div>
+              </div>
+
+              {listing.issues?.length > 0 && (
+                <div className="mt-2 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 text-[13px]">
+                  <div className="font-semibold text-rose-800 dark:text-rose-200">
+                    Amazon reports {listing.issues.length} issue{listing.issues.length === 1 ? '' : 's'}
+                  </div>
+                  <ul className="mt-1 space-y-1">
+                    {listing.issues.map((i) => (
+                      <li key={`${i.code}-${i.message}`} className="text-rose-800 dark:text-rose-200">
+                        <span className="font-mono text-[11.5px] font-semibold">{i.severity}</span> · {i.message}
+                        <span className="text-rose-600 dark:text-rose-300">
+                          {' '}
+                          ({i.code}
+                          {i.categories?.length ? ` · ${i.categories.join(', ')}` : ''})
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {listing.variation && (
+                <div className="mt-2 rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-[13px]">
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <span className="font-semibold text-ink-900 dark:text-slate-100">Variation</span>
+                    <span className="text-ink-600 dark:text-slate-300">
+                      {listing.variation.role}
+                      {listing.variation.parent_asin && (
+                        <>
+                          {' '}
+                          of <span className="font-mono">{listing.variation.parent_asin}</span>
+                        </>
+                      )}
+                    </span>
+                    {listing.variation.theme && <span className={MUTED}>theme {listing.variation.theme}</span>}
+                    {Object.entries(listing.variation.theme_values || {}).map(([k, v]) => (
+                      <span key={k} className="rounded-md bg-ink-100 dark:bg-slate-800 px-2 py-0.5 text-[12px] text-ink-700 dark:text-slate-300">
+                        {k.replace(/_/g, ' ')}: {v}
+                      </span>
+                    ))}
+                  </div>
+                  {listing.variation.siblings?.length > 0 && (
+                    <ul className="mt-2 divide-y divide-ink-100 dark:divide-slate-800">
+                      {listing.variation.siblings.map((s) => (
+                        <li key={s.asin} className="flex flex-wrap items-baseline gap-x-2 py-1.5">
+                          {knownAsins.has(s.asin) ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpen({ accountId, asin: s.asin, marketplaceId })}
+                              className="font-mono text-[12px] text-brand-700 dark:text-brand-400 hover:underline"
+                              title="Open this sibling's details"
+                            >
+                              {s.asin}
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[12px] text-ink-500 dark:text-slate-400" title="Not one of the ASINs in the data">
+                              {s.asin}
+                            </span>
+                          )}
+                          <span className="text-ink-700 dark:text-slate-300">{Object.values(s.theme_values || {}).join(' · ') || NONE}</span>
+                          {s.title && <span className="max-w-[520px] truncate text-[12px] text-ink-400 dark:text-slate-500">{s.title}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </DialogSection>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── the screen ──────────────────────────────────────────────────────────────────
 
 function SegmentButton({ active, onClick, children }) {
@@ -1914,6 +2741,8 @@ export default function AsinHealthScreen({
   projectName = 'ASIN Health',
   onNewProject,
   hideFoundation,
+  // ({ productUrl, foundationThreadId, asin }) → opens the PDP agent, prefilled.
+  onSendToPdp,
 }) {
   const [tab, setTab] = useState('digest');
   const [data, setData] = useState(null); // the raw dummy data, every company
@@ -1924,6 +2753,8 @@ export default function AsinHealthScreen({
   const [running, setRunning] = useState(null);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState(null);
+  // The listing whose details dialog is open: { accountId, asin, marketplaceId }, or null.
+  const [details, setDetails] = useState(null);
   const runAbort = useRef(null);
 
   // Which run the open tab reads, and so which run its button starts. Content fixes
@@ -1947,11 +2778,29 @@ export default function AsinHealthScreen({
   const lookup = useMemo(() => {
     const accounts = {};
     const names = {};
+    // asin → { role, listingStatus, marketplaceId }: whether its page can go to the PDP
+    // agent, and on which Amazon site.
+    const listings = {};
     for (const c of data?.accounts || []) {
       accounts[c.account.account_id] = { ...c.account, asin_count: c.listings.length };
-      for (const l of c.listings) names[l.asin] = l.product_name;
+      for (const l of c.listings) {
+        names[l.asin] = l.product_name;
+        listings[l.asin] = {
+          role: l.variation?.role || null,
+          listingStatus: null,
+          marketplaceId: l.marketplace_id || null,
+        };
+      }
+      // The listing status is on the snapshots; the latest day's is today's.
+      const latest = {};
+      for (const s of c.snapshots) {
+        if (!latest[s.asin] || s.snapshot_date > latest[s.asin].snapshot_date) latest[s.asin] = s;
+      }
+      for (const [asin, s] of Object.entries(latest)) {
+        if (listings[asin]) listings[asin].listingStatus = s.listing_status;
+      }
     }
-    return { accounts, names };
+    return { accounts, names, listings, openDetails: setDetails };
   }, [data]);
   const companies = Object.values(lookup.accounts);
 
@@ -1992,6 +2841,9 @@ export default function AsinHealthScreen({
       setRunning(null);
     }
   }
+
+  // Stable, so the dialog's Escape listener is not re-bound on every render.
+  const closeDetails = useCallback(() => setDetails(null), []);
 
   const pick = (list) => (list || []).filter((a) => a.account_id === selected);
   // A run is per company, so a company not run yet shows the "no run" note.
@@ -2058,7 +2910,7 @@ export default function AsinHealthScreen({
     body = ranDaily ? (
       <div className="space-y-6">
         {pick(results.daily.accounts).map((a) => (
-          <ContentCompany key={a.account_id} account={a} />
+          <ContentCompany key={a.account_id} account={a} onSendToPdp={onSendToPdp} />
         ))}
       </div>
     ) : (
@@ -2185,6 +3037,16 @@ export default function AsinHealthScreen({
         </div>
       </main>
     </div>
+    {details && (
+      <AsinDetailDialog
+        target={details}
+        data={data}
+        daily={results.daily}
+        weekly={results.weekly}
+        onClose={closeDetails}
+        onOpen={setDetails}
+      />
+    )}
     </Lookup.Provider>
   );
 }
