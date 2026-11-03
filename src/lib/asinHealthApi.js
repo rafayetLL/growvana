@@ -37,9 +37,8 @@
 //
 // The chat — the one part with a thread, one company per thread:
 //
-//   POST /api/v1/asin-health/chat/init     { thread_id, account_id } → { thread_id, account_id }
-//   POST /api/v1/asin-health/chat/stream   { thread_id, user_message } → SSE frames:
-//   (under /asin-health-chat/* until 2026-11-03)
+//   POST /api/v1/asin-health-chat/init     { thread_id, account_id } → { thread_id, account_id }
+//   POST /api/v1/asin-health-chat/stream   { thread_id, user_message } → SSE frames:
 //     { type: 'ai_message_token', content }   many, in order
 //     { type: 'done', thread_id, ai_message } | { type: 'error', message }
 //   Until 2026-10-30 it also sent { type: 'data_query', query } per data read (commented).
@@ -187,7 +186,7 @@ export function canSendToPdp({ score, role, listingStatus }) {
 /** Open a chat thread on one company. */
 export function initAsinChat(threadId, accountId, signal) {
   return postJson(
-    '/asin-health/chat/init',
+    '/asin-health-chat/init',
     { thread_id: threadId, account_id: accountId },
     'Could not start the chat',
     signal,
@@ -196,7 +195,7 @@ export function initAsinChat(threadId, accountId, signal) {
 
 /** One question; yields the stream's frames as they arrive. */
 export async function* streamAsinChat(threadId, userMessage, signal) {
-  const res = await fetch(`${API_BASE}/asin-health/chat/stream`, {
+  const res = await fetch(`${API_BASE}/asin-health-chat/stream`, {
     method: 'POST',
     headers: jsonHeaders(),
     body: JSON.stringify({ thread_id: threadId, user_message: userMessage }),
