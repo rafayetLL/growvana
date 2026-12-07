@@ -68,6 +68,8 @@
 // itself on its first run (no /init prefetch).
 
 import { apiKeyHeader, jsonHeaders } from './apiKey';
+import { dummyAccountIdFor } from './growvanaAccount';
+import { appendMemorySelection } from './memoryApi';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL;
 
@@ -84,6 +86,7 @@ export async function initMetaAdAgent({
   path,
   tenant_id,
   account_id,
+  memory_selection,
 }) {
   // NO-ACCOUNT mode: the backend takes tenant_id/account_id as an optional PAIR
   // — pass both undefined to start without a connected ad account (create path
@@ -97,6 +100,8 @@ export async function initMetaAdAgent({
       path,
       tenant_id,
       account_id,
+      growvana_account_id: dummyAccountIdFor(foundation_thread_id || thread_id),
+      memory_selection,
     }),
   });
   if (!res.ok) {
@@ -120,10 +125,13 @@ export async function initMetaAdAgentWithPdf({
   tenant_id,
   account_id,
   pdfFile,
+  memory_selection,
 }) {
   const form = new FormData();
   form.append('thread_id', thread_id);
   form.append('path', path);
+  form.append('growvana_account_id', dummyAccountIdFor(thread_id));
+  appendMemorySelection(form, memory_selection);
   // NO-ACCOUNT mode: append the pair only when present — FormData would
   // stringify undefined into the literal "undefined" otherwise.
   if (tenant_id != null && account_id != null) {

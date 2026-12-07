@@ -63,6 +63,8 @@
 // webhook relay. Subscribe with `subscribeProgress(thread_id)`.
 
 import { apiKeyHeader, jsonHeaders } from './apiKey';
+import { dummyAccountIdFor } from './growvanaAccount';
+import { appendMemorySelection } from './memoryApi';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL;
 
@@ -78,11 +80,16 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL;
  * when foundation and email share a thread; pass a different one when they
  * were created independently.
  */
-export async function initEmailAgent({ thread_id, foundation_thread_id }) {
+export async function initEmailAgent({ thread_id, foundation_thread_id, memory_selection }) {
   const res = await fetch(`${API_BASE}/email-agent/init`, {
     method: 'POST',
     headers: jsonHeaders(),
-    body: JSON.stringify({ thread_id, foundation_thread_id }),
+    body: JSON.stringify({
+      thread_id,
+      foundation_thread_id,
+      growvana_account_id: dummyAccountIdFor(foundation_thread_id || thread_id),
+      memory_selection,
+    }),
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -98,9 +105,11 @@ export async function initEmailAgent({ thread_id, foundation_thread_id }) {
  * sourced from the uploaded PDF (must contain the headings "Brand Bible"
  * and "Buyer Personas" in that order).
  */
-export async function initEmailAgentWithPdf({ thread_id, pdfFile }) {
+export async function initEmailAgentWithPdf({ thread_id, pdfFile, memory_selection }) {
   const form = new FormData();
   form.append('thread_id', thread_id);
+  form.append('growvana_account_id', dummyAccountIdFor(thread_id));
+  appendMemorySelection(form, memory_selection);
   form.append('pdf_file', pdfFile);
   const res = await fetch(`${API_BASE}/email-agent/init_with_pdf`, {
     method: 'POST',

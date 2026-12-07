@@ -310,7 +310,7 @@ function AppInner() {
     }
   }
 
-  async function start({ company_url, file_urls }) {
+  async function start({ company_url, file_urls, memory_selection }) {
     setLoading(true);
     setError(null);
     setInitProgress({});
@@ -342,6 +342,7 @@ function AppInner() {
         thread_id,
         company_url,
         file_urls,
+        memory_selection,
         webhook_request,
       });
       setInitResult(result);

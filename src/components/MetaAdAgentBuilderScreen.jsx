@@ -6,6 +6,7 @@ import { ChatMessageItem } from './MessageRenderers.jsx';
 import { initMetaAdAgent, initMetaAdAgentWithPdf, streamMetaAdAgent } from '../lib/metaAdAgentApi.js';
 import { buildWebhookRequest, subscribeProgress } from '../lib/webhookBus.js';
 import BlueprintPicker from './BlueprintPicker.jsx';
+import MemoryPicker from './MemoryPicker.jsx';
 import { useNewThread, useThreadNav, useThreadResume } from '../lib/threadNav.jsx';
 import {
   IconArrowLeft,
@@ -326,6 +327,8 @@ export default function MetaAdAgentBuilderScreen({
   // this, the No-account entry accepted a PDF and nothing else, so a Blueprint that
   // already existed on a Foundation thread had to be re-exported to be usable.
   const [pickedBlueprintId, setPickedBlueprintId] = useState('');
+  // undefined = the agent's default; see lib/memoryApi.js.
+  const [memorySelection, setMemorySelection] = useState(undefined);
   // Which account tab is selected — an index into ACCOUNT_TABS (last = "No account").
   const [accountIdx, setAccountIdx] = useState(0);
   // Typed-credential gate RETIRED in favor of the account tabs — kept for restore.
@@ -556,10 +559,11 @@ export default function MetaAdAgentBuilderScreen({
       // session's own, because choosing one is deliberate where the session's id
       // arrives silently on a prop.
       const res = pdfFile
-        ? await initMetaAdAgentWithPdf({ ...common, pdfFile })
+        ? await initMetaAdAgentWithPdf({ ...common, pdfFile, memory_selection: memorySelection })
         : await initMetaAdAgent({
             ...common,
             foundation_thread_id: pickedBlueprintId || threadId,
+            memory_selection: memorySelection,
           });
       if (res.path === 'create_ads') {
         setMessages(res.ai_message ? [{ role: 'assistant', content: res.ai_message, time: Date.now() }] : []);
@@ -829,6 +833,7 @@ export default function MetaAdAgentBuilderScreen({
             setPdfFile={setPdfFile}
             pickedBlueprintId={pickedBlueprintId}
             setPickedBlueprintId={setPickedBlueprintId}
+            onMemoryChange={setMemorySelection}
           />
         ) : (
           <div className="flex-1 flex min-h-0">
@@ -1029,6 +1034,7 @@ function SetupView({
   path, setPath, accountTabs, accountIdx, setAccountIdx,
   initLoading, initError, onStart, pdfFile, setPdfFile,
   pickedBlueprintId, setPickedBlueprintId,
+  onMemoryChange,
   // Why reopening a past campaign did not work. Shown above the form, never
   // instead of it — a failed reopen must not leave someone with nowhere to go.
   resumeError,
@@ -1175,6 +1181,8 @@ function SetupView({
               )}
             </Field>
           </div>
+
+          <MemoryPicker className="mt-4" onChange={onMemoryChange} />
 
           {initError && (
             <div className="mt-4 text-[12.5px] text-danger bg-danger/5 border border-danger/30 rounded-lg px-3 py-2">

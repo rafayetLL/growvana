@@ -10,6 +10,7 @@ import {
   IconCheck,
 } from './icons.jsx';
 import { Spinner } from './MessageRenderers.jsx';
+import MemoryPicker from './MemoryPicker.jsx';
 import { useTheme } from '../lib/theme.js';
 import { INIT_FILE_EXTENSIONS, formatExtensions } from '../lib/fileTypes.js';
 
@@ -69,6 +70,7 @@ function ProgressStep({ label, done, message }) {
 
 export default function Onboarding({ onContinue, onSkip, loading, error, progress = {} }) {
   const [companyUrl, setCompanyUrl] = useState('');
+  const [memorySelection, setMemorySelection] = useState(undefined);
   const [fileUrls, setFileUrls] = useState(['']);
   // Captured at submit so the progress stepper shows the right steps even
   // after the user-visible form state has been reset.
@@ -98,12 +100,16 @@ export default function Onboarding({ onContinue, onSkip, loading, error, progres
   function handleContinue() {
     if (!canContinue) return;
     setSubmittedHasFiles(cleanedFileUrls.length > 0);
-    onContinue({ company_url: companyUrl.trim(), file_urls: cleanedFileUrls });
+    onContinue({
+      company_url: companyUrl.trim(),
+      file_urls: cleanedFileUrls,
+      memory_selection: memorySelection,
+    });
   }
   function handleSkip() {
     if (!canSkip) return;
     setSubmittedHasFiles(false);
-    onSkip({ company_url: companyUrl.trim(), file_urls: [] });
+    onSkip({ company_url: companyUrl.trim(), file_urls: [], memory_selection: memorySelection });
   }
 
   return (
@@ -287,6 +293,8 @@ export default function Onboarding({ onContinue, onSkip, loading, error, progres
               ))}
             </div>
           </section>
+
+          <MemoryPicker className="mt-5" onChange={setMemorySelection} />
 
           {/* Error */}
           {error && (

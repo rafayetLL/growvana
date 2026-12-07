@@ -1,99 +1,42 @@
-// Thin client for the /api/v1/forecast-agent endpoints.
+// Thin client for the /api/v1/forecasting-agent endpoints (backend `dev`).
 //
-// Two POSTs run the conversation; three GETs read a thread back (see
-// API Documenttions/Forecast Agent API Documentation V1.md). There is no
-// upload endpoint and no thread roster — a thread is reopened by ID.
+// Both POST bodies are wrapped — { init_request: {...} } and { stream_request: {...} }.
+//   POST /init                     { thread_id, account_name?, foundation_thread_id?,
+//                                    file_urls?, growvana_account_id, memory_selection? }
+//                                  → { thread_id, account_name, ai_message, files }
+//                                  400 ThreadExistsError when the id is taken.
+//   POST /stream (SSE)             { thread_id, user_message?, gap_answers?, attachment_urls? }
+//   POST /upload/{thread_id}       multipart `files` → [file] — staged for the next turn
+//   GET  /threads                  → [{ thread_id, account_name, status, turn_count, updated_at, title }]
+//   GET  /threads/{thread_id}      → { status, total_cost_usd, pending_questions, pending_brief,
+//                                      uploads, outputs, turns: [{ user_message, files_added,
+//                                      gap_answers, frames, status, error }], last_turn }
+//   GET  /threads/{thread_id}/live (SSE) — re-attach to a running turn (replays, then live);
+//                                  409 when no turn runs here
+//   POST /threads/{thread_id}/interrupt → { interrupted }
+//   DELETE /threads/{thread_id}    → { deleted } — refused while a turn runs
+//   GET  /files/{thread_id}/{name} — a deliverable's bytes
 //
-//   POST /api/v1/forecast-agent/init  (JSON)
-//     { thread_id, foundation_thread_id }   — both required
-//     thread_id pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
-//     200 → { thread_id, foundation_thread_id }
-//     400 → { error: 'ThreadExistsError', message, details } — the thread
-//       already exists; the caller treats that as "open it" (GET /history)
-//       since the server keeps the whole conversation.
-//     422 → FastAPI's own { detail: [...] } envelope (schema violation).
+// Stream frames (`type`): ai_message_token {content, segment} · tool_activity
+// {tool, label, summary, status} · questions {questions, understanding, assumptions,
+// missing} · file {name, mime_type, size_bytes, description} · file_problem {name,
+// problem, remedy} · then one done {ai_message, files, file_problems, questions,
+// understanding, assumptions, missing, usage} or error {status, code, message}.
+// Closing the stream does NOT stop a turn — only /interrupt does.
 //
-//   POST /api/v1/forecast-agent/stream  (JSON → SSE)
-//     { thread_id, user_message, attachment_urls? }
-//     attachment_urls are http(s) addresses the BACKEND downloads once at
-//     turn start (50 MB gate, any MIME) — the frontend never uploads
-//     bytes. A URL only needs to be alive at the instant /stream is
-//     called; after that the file lives on the thread forever and an
-//     identical re-send is a no-op.
-//
-// Every runtime failure arrives as an `error` FRAME on an HTTP 200
-// stream — only a body-schema violation (empty message, bad thread_id)
-// returns a non-200 (422 JSON, no stream). Frames are `data: <json>`
-// lines discriminated on `type`; heartbeats are `: ping` comment lines
-// (skipped by the parse loop). The dialect (2026-09-02, outputs taken OFF
-// the stream — the user's call: "we only need to stream the messages, the
-// outputs can be sent by get api"):
-//
-//   - { type: 'text_delta', content }
-//       Main-agent text token — append live.
-//   - { type: 'text_final', content }
-//       Canonical full text of a block; deltas already built the same
-//       string, so the screen ignores it.
-//   - { type: 'tool_use', id, name, input }
-//   - { type: 'tool_result', tool_use_id, content, is_error }
-//   - { type: 'done', subtype, thread_id, session_id, result,
-//       total_cost_usd, running_total_cost_usd, num_turns }
-//       subtype: 'success' | 'error_max_turns' | 'error_max_budget_usd'.
-//       Carries NO output list — a turn's files are read back separately
-//       with `listForecastOutputs` once the turn is over.
-//   - { type: 'error', status, code, message }
-//       status is the exception class name — 'ValidationError' (an
-//       attachment refusal names the file in `message`),
-//       'ThreadBusyError', 'NotFoundError', 'StreamTimeoutError',
-//       'AgentError', 'InternalServerError'. Discriminate on `status`;
-//       `code` is 'error' for everything except the timeout's 'timeout'.
-//       Carries no output list either — a turn that died may still have
-//       produced files, read back the same way as a successful turn's.
-//
-// Thread-level reads (2026-09-02, user's calls: outputs shown in the UI the
-// way the other agents' artifacts are, and a previous thread reopenable):
-//
-//   GET /api/v1/forecast-agent/threads/{thread_id}/history
-//     → { thread_id, title, total_cost_usd, messages: [{ id, role, parts }] }
-//       parts: { type:'text', text } | { type:'attachment_note', text } |
-//              { type:'tool_use', id, name, input, result?: {content, is_error} }
-//       Carries no output list — call `listForecastOutputs` separately when
-//       reopening a thread.
-//
-//   GET /api/v1/forecast-agent/threads/{thread_id}/outputs
-//     → { thread_id, outputs: [{ file_name, mime_type }] }
-//       Every file the agent has produced on the thread, newest first.
-//       There is no URL, path, size or modified time on the wire: a file's
-//       bytes are fetched (only) from
-//       GET /threads/{thread_id}/outputs/{file_name}, so the screen
-//       identifies and requests a file by `file_name` alone.
-//
-//   GET /api/v1/forecast-agent/threads/{thread_id}/outputs/{file_name}
-//     → the file's bytes, with the right Content-Type and a
-//       Content-Disposition filename. `file_name` must be URL-encoded.
-//     This is the ONLY way to fetch a file's bytes — `forecastOutputUrl`
-//     builds this address; there is no separate preview route. The backend
-//     no longer recalculates a workbook after the turn — the agent
-//     calculates it DURING the turn — so a file here is final the moment
-//     the turn that wrote it ends.
-//
-// (GET /threads — the roster — was built and dropped the same day, user's
-// call; `listForecastThreads` below is commented out with it. The
-// output-preview route was never built / was removed alongside the earlier
-// public-URL design — `getForecastOutputPreview` stays commented out below;
-// restore only alongside that GET route existing on the backend.)
+// These routes are not behind the API key on the backend; the key is sent anyway
+// so nothing breaks the day they are.
 
 import { apiKeyHeader, jsonHeaders } from './apiKey';
+import { dummyAccountIdFor } from './growvanaAccount';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL;
+const BASE = `${API_BASE}/forecasting-agent`;
 
-export const FORECAST_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const FORECAST_THREAD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-// Turns a non-OK response into an Error carrying the backend's own
-// message. Two envelopes exist: GrowvanaException's {error, message,
-// details} and FastAPI validation's {detail: [...]} — `status` carries
-// the class name in the first case so callers can branch on it
-// (ThreadExistsError → open the existing thread).
+// A non-OK response as an Error carrying the backend's message. `status` is the
+// exception class (`ThreadExistsError`), `code` its details code.
 async function throwFromResponse(res, label) {
   let body = null;
   try {
@@ -110,18 +53,9 @@ async function throwFromResponse(res, label) {
     'request failed';
   const err = new Error(`${label}: ${message}`);
   err.status = body?.error || null;
+  err.code = body?.details?.code || null;
   err.httpStatus = res.status;
   throw err;
-}
-
-export async function initForecastThread({ thread_id, foundation_thread_id }) {
-  const res = await fetch(`${API_BASE}/forecast-agent/init`, {
-    method: 'POST',
-    headers: jsonHeaders(),
-    body: JSON.stringify({ thread_id, foundation_thread_id }),
-  });
-  if (!res.ok) await throwFromResponse(res, 'forecast-agent init failed');
-  return res.json();
 }
 
 async function getJson(url, label) {
@@ -130,74 +64,78 @@ async function getJson(url, label) {
   return res.json();
 }
 
-// export function listForecastThreads() {
-//   return getJson(`${API_BASE}/forecast-agent/threads`, 'forecast-agent thread list failed');
-// }
-
-export function getForecastHistory(thread_id) {
-  return getJson(
-    `${API_BASE}/forecast-agent/threads/${encodeURIComponent(thread_id)}/history`,
-    'forecast-agent history failed',
-  );
-}
-
-// The per-thread output list — every file the agent has produced, newest
-// first, as [{ file_name, mime_type }]. Restored 2026-09-02: outputs no
-// longer ride the `done`/`error` frames or `GET /history`, so this is the
-// only way to learn what a thread's files are.
-export function listForecastOutputs(thread_id) {
-  return getJson(
-    `${API_BASE}/forecast-agent/threads/${encodeURIComponent(thread_id)}/outputs`,
-    'forecast-agent output list failed',
-  );
-}
-
-// Reversed 2026-09-02 (again): outputs are served BY FILE NAME off the
-// backend, not off a permanent cloud URL — this is the one place a file's
-// bytes can be fetched from.
-//
-// **BLOCKS THE MERGE OF `213-forecasting-agent`.** This returns a bare URL, and
-// `ForecastAgentScreen` hands it to `<a href download>` and `<iframe src>` — neither
-// of which can carry an `X-API-KEY` header. The forecast routes are not registered in
-// `api/v1/router.py` yet, so nothing is broken TODAY; the day that branch merges and
-// the router guards them, every forecast download link and the PDF preview start
-// returning 401 with nothing on screen explaining why. Whoever merges 213 has to pick
-// one first: fetch the bytes with `apiKeyHeader()` and hand the element an object URL,
-// or let that one route accept the key another way. Adding the guard without doing so
-// is a silent break. See issue #236.
-export function forecastOutputUrl(thread_id, file_name) {
-  return `${API_BASE}/forecast-agent/threads/${encodeURIComponent(thread_id)}/outputs/${encodeURIComponent(file_name)}`;
-}
-
-// PARKED — there is no server-rendered preview route; spreadsheets are
-// rendered client-side (SheetJS) off the bytes from forecastOutputUrl.
-// export function getForecastOutputPreview(thread_id, file_name) {
-//   return getJson(
-//     `${API_BASE}/forecast-agent/threads/${encodeURIComponent(thread_id)}/output-preview/${encodeURIComponent(file_name)}`,
-//     'forecast-agent preview failed',
-//   );
-// }
-
-export async function* streamForecastTurn({
+export async function initForecastThread({
   thread_id,
-  user_message,
-  attachment_urls,
-  signal,
+  account_name,
+  foundation_thread_id,
+  memory_selection,
 }) {
-  const res = await fetch(`${API_BASE}/forecast-agent/stream`, {
+  const body = {
+    thread_id,
+    growvana_account_id: dummyAccountIdFor(foundation_thread_id || thread_id),
+  };
+  if (account_name) body.account_name = account_name;
+  if (foundation_thread_id) body.foundation_thread_id = foundation_thread_id;
+  if (memory_selection !== undefined) body.memory_selection = memory_selection;
+  // Wrapped: the endpoint also takes an optional `webhook_request`, so FastAPI
+  // expects each body parameter under its own key.
+  const res = await fetch(`${BASE}/init`, {
     method: 'POST',
     headers: jsonHeaders(),
-    body: JSON.stringify({
-      thread_id,
-      user_message,
-      attachment_urls: attachment_urls || [],
-    }),
-    signal,
+    body: JSON.stringify({ init_request: body }),
   });
-  if (!res.ok || !res.body) {
-    await throwFromResponse(res, 'forecast-agent stream failed');
-  }
+  if (!res.ok) await throwFromResponse(res, 'Could not open the forecast thread');
+  return res.json();
+}
 
+export function listForecastThreads() {
+  return getJson(`${BASE}/threads?limit=100`, 'Could not list forecast threads');
+}
+
+export function getForecastThread(thread_id) {
+  return getJson(
+    `${BASE}/threads/${encodeURIComponent(thread_id)}`,
+    'Could not load the forecast thread',
+  );
+}
+
+export async function uploadForecastFiles(thread_id, files) {
+  const form = new FormData();
+  for (const file of files) form.append('files', file, file.name);
+  const res = await fetch(`${BASE}/upload/${encodeURIComponent(thread_id)}`, {
+    method: 'POST',
+    headers: apiKeyHeader(), // the browser sets the multipart Content-Type
+    body: form,
+  });
+  if (!res.ok) await throwFromResponse(res, 'Upload failed');
+  return res.json();
+}
+
+export async function interruptForecastTurn(thread_id) {
+  const res = await fetch(`${BASE}/threads/${encodeURIComponent(thread_id)}/interrupt`, {
+    method: 'POST',
+    headers: apiKeyHeader(),
+  });
+  if (!res.ok) await throwFromResponse(res, 'Could not stop the turn');
+  return res.json();
+}
+
+export async function deleteForecastThread(thread_id) {
+  const res = await fetch(`${BASE}/threads/${encodeURIComponent(thread_id)}`, {
+    method: 'DELETE',
+    headers: apiKeyHeader(),
+  });
+  if (!res.ok) await throwFromResponse(res, 'Could not delete the thread');
+  return res.json();
+}
+
+// Built from API_BASE rather than taken from the payload's `url`, which the
+// backend builds from its own PUBLIC_BASE_URL and may point elsewhere.
+export function forecastOutputUrl(thread_id, file_name) {
+  return `${BASE}/files/${encodeURIComponent(thread_id)}/${encodeURIComponent(file_name)}`;
+}
+
+async function* readFrames(res) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
@@ -209,7 +147,7 @@ export async function* streamForecastTurn({
     buf = parts.pop() ?? '';
     for (const p of parts) {
       const line = p.trim();
-      if (!line.startsWith('data:')) continue;
+      if (!line.startsWith('data:')) continue; // `: ping` heartbeats
       const payload = line.slice(5).trimStart();
       if (!payload) continue;
       try {
@@ -219,4 +157,34 @@ export async function* streamForecastTurn({
       }
     }
   }
+}
+
+export async function* streamForecastTurn({
+  thread_id,
+  user_message,
+  gap_answers,
+  attachment_urls,
+  signal,
+}) {
+  const body = { thread_id };
+  if (user_message) body.user_message = user_message;
+  if (gap_answers) body.gap_answers = gap_answers;
+  if (attachment_urls?.length) body.attachment_urls = attachment_urls;
+  const res = await fetch(`${BASE}/stream`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify({ stream_request: body }), // wrapped, like /init
+    signal,
+  });
+  if (!res.ok || !res.body) await throwFromResponse(res, 'Forecast turn failed');
+  yield* readFrames(res);
+}
+
+export async function* streamForecastLive({ thread_id, signal }) {
+  const res = await fetch(`${BASE}/threads/${encodeURIComponent(thread_id)}/live`, {
+    headers: apiKeyHeader(),
+    signal,
+  });
+  if (!res.ok || !res.body) await throwFromResponse(res, 'Could not re-attach to the turn');
+  yield* readFrames(res);
 }

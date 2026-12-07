@@ -12,6 +12,7 @@ import {
   streamEmailAgent,
 } from '../lib/emailAgentApi.js';
 import BlueprintPicker from './BlueprintPicker.jsx';
+import MemoryPicker from './MemoryPicker.jsx';
 import { useNewThread, useThreadNav, useThreadResume } from '../lib/threadNav.jsx';
 import { buildWebhookRequest, subscribeProgress } from '../lib/webhookBus.js';
 import {
@@ -165,6 +166,8 @@ export default function EmailAgentBuilderScreen({
   const [phase, setPhase] = useState('ready'); // 'setup' | 'ready'
   const [pickedBlueprintId, setPickedBlueprintId] = useState('');
   const [pdfFile, setPdfFile] = useState(null);
+  // undefined = the agent's default; see lib/memoryApi.js.
+  const [memorySelection, setMemorySelection] = useState(undefined);
 
   const [initLoading, setInitLoading] = useState(false);
   const [initError, setInitError] = useState(null);
@@ -330,10 +333,11 @@ export default function EmailAgentBuilderScreen({
     setBlueprintMissing(false);
     try {
       const res = pdfFile
-        ? await initEmailAgentWithPdf({ thread_id: target, pdfFile })
+        ? await initEmailAgentWithPdf({ thread_id: target, pdfFile, memory_selection: memorySelection })
         : await initEmailAgent({
             thread_id: target,
             foundation_thread_id: foundationId,
+            memory_selection: memorySelection,
           });
       const intro = res?.ai_message || '';
       setMessages(intro ? [{ role: 'assistant', content: intro, time: Date.now() }] : []);
@@ -763,6 +767,7 @@ export default function EmailAgentBuilderScreen({
             loading={initLoading}
             error={initError}
             onStart={startNewCampaign}
+            onMemoryChange={setMemorySelection}
           />
         ) : (
         <div className="flex-1 flex min-h-0">
@@ -1064,6 +1069,7 @@ function NewCampaignSetup({
   loading,
   error,
   onStart,
+  onMemoryChange,
 }) {
   // What this campaign will actually run on, said plainly — with nothing picked it
   // falls back to the project's own Foundation, and a user should not have to infer
@@ -1132,6 +1138,8 @@ function NewCampaignSetup({
             Blueprint.
           </p>
         )}
+
+        <MemoryPicker className="mt-4" onChange={onMemoryChange} />
 
         {error && (
           <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[12.5px] text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">

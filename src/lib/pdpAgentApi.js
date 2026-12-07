@@ -202,6 +202,8 @@
 //   stage — which is a plain assignment, like the scout's.
 
 import { apiKeyHeader, jsonHeaders } from './apiKey';
+import { dummyAccountIdFor } from './growvanaAccount';
+import { appendMemorySelection } from './memoryApi';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL;
 
@@ -243,6 +245,7 @@ export async function initPdpAgent({
   product_url,
   product_text,
   image_urls,
+  memory_selection,
   webhook_request,
 }) {
   const body = {
@@ -254,6 +257,8 @@ export async function initPdpAgent({
       product_url,
       product_text,
       image_urls,
+      growvana_account_id: dummyAccountIdFor(foundation_thread_id || thread_id),
+      memory_selection,
     },
   };
   if (webhook_request) body.webhook_request = webhook_request;
@@ -296,11 +301,14 @@ export async function initPdpAgentWithPdf({
   product_text,
   image_urls,
   pdfFile,
+  memory_selection,
 }) {
   const form = new FormData();
   form.append('thread_id', thread_id);
   form.append('path', path);
   form.append('platform', platform);
+  form.append('growvana_account_id', dummyAccountIdFor(thread_id));
+  appendMemorySelection(form, memory_selection);
   // Append only what this path uses — FormData would stringify undefined into the
   // literal "undefined", which the backend would read as the other path's field
   // being present and reject the request.

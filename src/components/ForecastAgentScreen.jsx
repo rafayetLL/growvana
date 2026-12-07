@@ -1,98 +1,70 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import Sidebar from './Sidebar.jsx';
-import {
-  IconArrowLeft,
-  IconArrowRight,
-  IconChart,
-  IconDownload,
-  IconLink,
-} from './icons.jsx';
+import MemoryPicker from './MemoryPicker.jsx';
+import { IconArrowLeft, IconArrowRight, IconChart, IconDownload } from './icons.jsx';
 import {
   initForecastThread,
+  listForecastThreads,
+  getForecastThread,
+  deleteForecastThread,
+  uploadForecastFiles,
+  interruptForecastTurn,
   streamForecastTurn,
-  getForecastHistory,
-  listForecastOutputs,
+  streamForecastLive,
   forecastOutputUrl,
-  FORECAST_THREAD_ID_RE,
 } from '../lib/forecastAgentApi.js';
 import { apiKeyHeader } from '../lib/apiKey.js';
+import './ForecastAgentScreen.css';
 
-// Forecast Agent screen — the sixth agent, first on the Claude Agent SDK
-// rather than LangGraph. Modeled on EmailAgentSdkScreen.jsx (the SDK wire
-// reference) with the forecast deltas:
+// Forecasting Agent screen — a React port of the backend's original page
+// (growvana-ai-backend UI/index.html, served at /agent), with its look, its
+// thread list, starters, question cards, usage rows and composer. What it adds:
+// the account name and memory picker on the welcome screen (issue #346), read
+// when the first message creates the thread, and the preview panel on the right
+// for the workbooks the agent delivers. Wire in lib/forecastAgentApi.js.
 //
-//   - There IS an /init gate: thread_id + foundation_thread_id, once per
-//     thread. A 400 ThreadExistsError is treated as "open the existing
-//     thread" — the server keeps the whole conversation and /stream simply
-//     continues it.
-//   - Threads are local files on the server and REOPENABLE BY ID
-//     (2026-09-02, user's call): typing an existing id on the start card
-//     loads its conversation from GET /history and its files separately
-//     from `listForecastOutputs`. There is deliberately no thread list —
-//     the user dropped it the same day.
-//   - No session_id round-trip: the session is derived server-side from
-//     the thread_id. The `done` frame's session_id is informational.
-//   - Files attach as pasted URLs, never bytes — the backend downloads
-//     each once at turn start (50 MB gate, any MIME). There is no upload
-//     endpoint; a URL only needs to be alive when Send is pressed.
-//   - Outputs show as an ARTIFACT, the way Claude shows one: a collapsible
-//     panel on the right, keyed on `file_name` alone (2026-09-02, reversed
-//     again — there is no output URL any more; every file is identified by
-//     name and its bytes come ONLY from the backend's
-//     `GET /threads/{id}/outputs/{file_name}`, built here by
-//     `forecastOutputUrl`). The output LIST itself no longer rides the
-//     `done`/`error` frames or `GET /history` (2026-09-02, the user's call:
-//     "we only need to stream the messages, the outputs can be sent by get
-//     api") — it is read with `listForecastOutputs`, once when a thread
-//     opens and once after every turn ends. Rendering is chosen from
-//     `mime_type` (the file extension is a fallback used only when the
-//     backend sends `application/octet-stream`): a spreadsheet
-//     (xlsx/xlsm/csv) is fetched as bytes and rendered CLIENT-SIDE with
-//     SheetJS, one tab per sheet, capped at 2,000 rows; a PDF renders in a
-//     plain iframe pointed at the download route; text/markdown/JSON is
-//     fetched and shown in a `<pre>`, capped at 200 KB; docx/pptx/anything
-//     else falls back to a message with Open and Download links and no
-//     preview. There is no server-side preview route and no public cloud
-//     link of any kind. The panel collapses to a rail of file icons and
-//     remembers its open/closed state in localStorage. A rebuild keeps the
-//     same `file_name`, so the preview re-fetches whenever the post-turn
-//     output list still names the currently-selected file, and never while
-//     a turn is running.
-//
-// Wire contract documented in `lib/forecastAgentApi.js`.
+// A turn is an ordered list of blocks — prose, an activity card (consecutive
+// tool calls), a file, an error — built by `applyFrame`, which renders a live
+// stream and a reopened thread's stored frames the same way. The question card
+// always sits last in its turn.
 
 const PANEL_OPEN_KEY = 'growvana.forecast.artifactPanelOpen';
+const SUPPORTED_FILE = /\.(xlsx|xlsm|xls|csv|tsv|pdf|pptx|docx|txt|md|json|png|jpe?g|webp)$/i;
+const FILE_ACCEPT = '.xlsx,.xlsm,.xls,.csv,.tsv,.pdf,.pptx,.docx,.txt,.md,.json,.png,.jpg,.jpeg,.webp';
+// What the original sends when a turn carries files and no words.
+const FILES_ONLY_MESSAGE = 'I have attached files for context.';
 
-function newId() {
-  return Math.random().toString(36).slice(2, 10);
+const STARTERS = [
+  ['Build a Q4 forecast', 'Weekly units ordered and shipped COGS by ASIN through December 31.'],
+  ['How did last week go?', 'Compare the latest complete week to the prior one, and flag what to worry about.'],
+  ['Plan purchase orders', 'What should I order each week to hold 6–8 weeks of cover through year end?'],
+  ['Path to a target', 'What growth is required to close the year at a number I give you?'],
+];
+
+let keySeq = 0;
+function newKey() {
+  keySeq += 1;
+  return `k${keySeq}`;
 }
 
 function newThreadId() {
-  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
-  return 'forecast-' + Math.random().toString(36).slice(2, 10);
+  return 'fc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
 }
 
-function isLikelyUrl(value) {
-  return /^https?:\/\/\S+$/i.test(value.trim());
+function fmtBytes(n) {
+  if (n == null) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
 }
 
-// Display name for an attachment URL — last path segment, decoded. The
-// backend derives its own name from Content-Disposition; this is only
-// the chip label.
-function fileNameFromUrl(url) {
-  try {
-    const path = new URL(url).pathname;
-    const last = path.split('/').filter(Boolean).pop();
-    return last ? decodeURIComponent(last) : url;
-  } catch {
-    return url;
-  }
+function fmtDuration(s) {
+  return s >= 60 ? `${(s / 60).toFixed(1)}m` : `${Math.round(s)}s`;
 }
 
-// The panel's open/collapsed state survives a reload. Every read and write
-// is guarded: storage can be absent or throw (private windows, blocked site
-// data), and the panel must render correctly with no stored value.
 function readPanelOpen() {
   try {
     const stored = window.localStorage.getItem(PANEL_OPEN_KEY);
@@ -110,38 +82,194 @@ function writePanelOpen(open) {
   }
 }
 
-// GET /history messages → the screen's own message shape. History parts are
-// text / attachment_note / tool_use (with an optional attached result), and
-// the roles are already user | assistant.
-function historyToMessages(history) {
-  return (history?.messages || []).map((m) => ({
-    id: m.id || newId(),
-    role: m.role,
-    parts: (m.parts || []).map((p) => {
-      if (p.type === 'tool_use') {
-        return {
-          type: 'tool_use',
-          id: p.id,
-          name: p.name,
-          input: p.input,
-          result: p.result || undefined,
-        };
-      }
-      if (p.type === 'attachment_note') {
-        return { type: 'attachment_note', text: p.text || '' };
-      }
-      return { type: 'text', text: p.text || '' };
-    }),
-  }));
+// ---- Turns ------------------------------------------------------------------
+
+function newTurn(live) {
+  return { key: newKey(), kind: 'turn', blocks: [], qs: null, qsState: null, qsAnswers: null, usage: null, live };
 }
 
-function systemNoteMessage(text, error = false) {
+function errorItem(status, code, message) {
+  return { key: newKey(), kind: 'error', status, code, message };
+}
+
+function briefOf(frame) {
   return {
-    id: newId(),
-    role: 'assistant',
-    parts: [{ type: 'system_note', text, error }],
+    understanding: frame.understanding || [],
+    assumptions: frame.assumptions || [],
+    missing: frame.missing || [],
   };
 }
+
+// One frame → the turn. Text frames carry a `segment` that increments at every
+// new text block; a new segment, or any other block in between, starts a new
+// prose block. Consecutive tool calls share one activity card.
+function applyFrame(turn, frame) {
+  const blocks = turn.blocks;
+  const last = blocks[blocks.length - 1];
+  switch (frame.type) {
+    case 'ai_message_token': {
+      const seg = frame.segment ?? null;
+      if (last && last.type === 'prose' && last.seg !== 'done' && (last.seg === null || seg === null || last.seg === seg)) {
+        const merged = { ...last, raw: last.raw + (frame.content || ''), seg: seg ?? last.seg };
+        return { ...turn, blocks: [...blocks.slice(0, -1), merged] };
+      }
+      return { ...turn, blocks: [...blocks, { type: 'prose', seg, raw: frame.content || '' }] };
+    }
+    case 'tool_activity': {
+      const item = {
+        tool: frame.tool || 'tool',
+        label: frame.label || 'Working',
+        summary: frame.summary || '',
+        denied: frame.status === 'denied',
+      };
+      if (last && last.type === 'acts') {
+        return { ...turn, blocks: [...blocks.slice(0, -1), { ...last, items: [...last.items, item] }] };
+      }
+      const kept = last && last.type === 'prose' && !last.raw ? blocks.slice(0, -1) : blocks;
+      return { ...turn, blocks: [...kept, { type: 'acts', items: [item] }] };
+    }
+    case 'file':
+      return { ...turn, blocks: [...blocks, { type: 'file', file: frame }] };
+    case 'questions':
+      return { ...turn, qs: { questions: frame.questions || [], brief: briefOf(frame) }, qsState: 'open' };
+    case 'done': {
+      // `ai_message` is every text block of the turn joined by a blank line, plus
+      // anything the runtime appended (the "say continue" note after a time limit,
+      // the sentence after a crash). The streamed blocks are a prefix of it: show
+      // the remainder, and the whole message only when nothing streamed.
+      const msg = (frame.ai_message || '').trim();
+      const streamed = blocks.filter((b) => b.type === 'prose').map((b) => b.raw.trim()).filter(Boolean);
+      const joined = streamed.join('\n\n');
+      let extra = '';
+      if (!streamed.length) extra = msg;
+      else if (joined && msg.startsWith(joined)) extra = msg.slice(joined.length).trim();
+      else if (msg && msg !== joined) extra = msg;
+      const next = extra ? [...blocks, { type: 'prose', seg: 'done', raw: extra }] : blocks;
+      return { ...turn, blocks: next, usage: frame.usage || {} };
+    }
+    case 'error':
+      return {
+        ...turn,
+        blocks: [...blocks, { type: 'error', status: frame.status, code: frame.code, message: frame.message }],
+      };
+    default:
+      return turn;
+  }
+}
+
+// Stored `gap_answers` carry only the questions the user answered, so they are
+// paired by `question_id`, never by position.
+function answersFor(questions, rows) {
+  const by = new Map((rows || []).filter((r) => r && r.answer).map((r) => [r.question_id, r.answer]));
+  return (questions || []).map((q, i) => {
+    const a = by.get(q.id) || by.get(`q${i + 1}`);
+    return a ? [a] : [];
+  });
+}
+
+function answersItem(questions, answers) {
+  return { key: newKey(), kind: 'answers', questions, answers };
+}
+
+function userItem(text, files) {
+  return { key: newKey(), kind: 'user', text, files };
+}
+
+// GET /threads/{id} → the feed. Each stored turn carries the frames it emitted,
+// so history renders through `applyFrame` exactly as the live stream did. The
+// open brief (if any) is the last turn's; a turn still running is left to /live.
+function replayThread(d) {
+  const items = [
+    {
+      key: newKey(),
+      kind: 'meta',
+      status: d.status,
+      turns: d.turn_count,
+      spent: d.total_cost_usd || 0,
+      filesIn: (d.uploads || []).length,
+      filesOut: (d.outputs || []).length,
+    },
+  ];
+  const turns = d.turns || [];
+  // Uploads no turn names (older threads) go on the first user turn so their names survive a reload.
+  const claimed = new Set();
+  turns.forEach((tr) => (tr.files_added || []).forEach((f) => claimed.add(f.relpath || f.name)));
+  const unclaimed = (d.uploads || []).filter((f) => !claimed.has(f.relpath || f.name));
+  const pendingOpen = (d.pending_questions || []).length > 0 || Boolean(d.pending_brief);
+  let prevQuestions = null;
+  let openTurn = null;
+  let running = false;
+  turns.forEach((tr, i) => {
+    const last = i === turns.length - 1;
+    if (tr.gap_answers?.length && prevQuestions) {
+      items.push(answersItem(prevQuestions, answersFor(prevQuestions, tr.gap_answers)));
+    }
+    const files = [...(tr.files_added || []), ...(i === 0 ? unclaimed : [])].map((f) => ({ name: f.name, size: f.size_bytes }));
+    if (tr.user_message || files.length) items.push(userItem(tr.user_message || '', files));
+    if (tr.status === 'running' && last) {
+      running = true;
+      return;
+    }
+    let turn = newTurn(false);
+    const next = turns[i + 1];
+    for (const f of tr.frames || []) {
+      if (f.type === 'questions') {
+        const questions = f.questions || [];
+        turn = applyFrame(turn, f);
+        if (last && pendingOpen) {
+          openTurn = turn.key;
+        } else {
+          turn = { ...turn, qsState: 'settled', qsAnswers: answersFor(questions, next?.gap_answers) };
+        }
+        prevQuestions = questions;
+        continue;
+      }
+      if (f.type === 'done' && f.questions?.length) prevQuestions = f.questions;
+      turn = applyFrame(turn, f);
+    }
+    if (tr.status === 'error' && tr.error && !turn.blocks.some((b) => b.type === 'error')) {
+      turn = { ...turn, blocks: [...turn.blocks, { type: 'error', status: 'Turn failed', code: 'turn_error', message: tr.error }] };
+    }
+    items.push(turn);
+  });
+  // A thread from before turns were stored: the last reply and the open brief are all there is.
+  if (!turns.length && d.last_turn) {
+    let turn = applyFrame(newTurn(false), d.last_turn);
+    if ((d.pending_questions || []).length || d.pending_brief) {
+      turn = { ...turn, qs: { questions: d.pending_questions || [], brief: d.pending_brief || {} }, qsState: 'open' };
+      openTurn = turn.key;
+    }
+    items.push(turn);
+  }
+  return { items, openTurn, running };
+}
+
+// The open question card's picks, preset to each recommended option. `explicit`
+// marks what the user actually touched — a typed reply sends only those.
+function openCard(turnKey, questions) {
+  const picks = {};
+  questions.forEach((q) => {
+    if (q.recommended && (q.options || []).includes(q.recommended)) picks[q.id] = q.recommended;
+  });
+  return { turnKey, questions, picks, explicit: {}, otherShown: {}, otherText: {} };
+}
+
+function cardAnswers(card, onlyTouched) {
+  return card.questions.map((q) => {
+    if (onlyTouched && !card.explicit[q.id]) return [];
+    return card.picks[q.id] ? [card.picks[q.id]] : [];
+  });
+}
+
+function updateTurn(feed, key, transform) {
+  return feed.map((item) => (item.key === key ? transform(item) : item));
+}
+
+function titleFrom(text) {
+  return text.slice(0, 52);
+}
+
+// ---- Preview helpers (the panel on the right) -------------------------------
 
 function fileExtension(fileName) {
   const idx = (fileName || '').lastIndexOf('.');
@@ -149,8 +277,7 @@ function fileExtension(fileName) {
 }
 
 // How a file is rendered is decided from `mime_type` — the extension is a
-// fallback used ONLY when the backend could not name one
-// (`application/octet-stream`).
+// fallback used ONLY when the backend could not name one.
 const SPREADSHEET_MIME_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', // xlsx
   'application/vnd.ms-excel.sheet.macroEnabled.12', // xlsm
@@ -164,7 +291,7 @@ function previewKind(fileName, mimeType) {
     if (SPREADSHEET_MIME_TYPES.has(mimeType)) return 'sheet';
     if (mimeType === 'application/pdf') return 'pdf';
     if (mimeType.startsWith('text/') || mimeType === 'application/json') return 'text';
-    return 'other'; // docx, pptx, and anything else with a stated MIME type
+    return 'other';
   }
   const ext = fileExtension(fileName);
   if (SPREADSHEET_EXTENSIONS.has(ext)) return 'sheet';
@@ -173,9 +300,8 @@ function previewKind(fileName, mimeType) {
   return 'other';
 }
 
-// SheetJS reads a sheet's range off its own `!ref` — there is no `range`
-// option on `sheet_to_html` — so capping rows means shrinking a CLONE of
-// that ref before conversion, never the workbook itself.
+// SheetJS reads a sheet's range off its own `!ref`, so capping rows means
+// shrinking a CLONE of that ref before conversion, never the workbook itself.
 const SHEET_PREVIEW_ROW_CAP = 2000;
 const SHEET_DOC_HEAD = `<!doctype html><html><head><meta charset="utf-8"/><style>
   body { margin:0; padding:10px; font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:#1e293b; background:#fff; }
@@ -200,9 +326,13 @@ function sheetToCappedHtml(workbook, sheetName) {
   return { html, truncated, rowsShown: endRow - range.s.r + 1, rowsTotal };
 }
 
-// Approximate — plain text is close enough to 1 byte/char for this cap to
-// matter in practice, and exactness is not the point.
 const TEXT_PREVIEW_CHAR_CAP = 200 * 1024;
+
+function toOutput(file) {
+  return { file_name: file.name, mime_type: file.mime_type, description: file.description };
+}
+
+// ---- The screen -------------------------------------------------------------
 
 export default function ForecastAgentScreen({
   activeView,
@@ -214,326 +344,344 @@ export default function ForecastAgentScreen({
   // thread, so the Foundations / Execution tabs are hidden.
   hideFoundation = false,
 }) {
-  // null until a thread is opened — the start card shows until then.
-  const [threadId, setThreadId] = useState(null);
-  const [threadInput, setThreadInput] = useState(() => newThreadId());
-  const [starting, setStarting] = useState(false);
-  const [startError, setStartError] = useState(null);
-
-  const [messages, setMessages] = useState([]); // {id, role, parts: [...]}
+  const [threads, setThreads] = useState([]); // [{ thread_id, title, status }]
+  const [rail, setRail] = useState(true); // thread list hidden, as the original opens
+  const [cur, setCur] = useState(null); // { id, title }
+  const [feed, setFeed] = useState([]);
+  const [card, setCard] = useState(null); // the one open question card
   const [input, setInput] = useState('');
+  const [pending, setPending] = useState([]); // [{ key, file, up }]
   const [busy, setBusy] = useState(false);
-  // Attachment URLs staged for the NEXT send; cleared on send.
-  // Shape: [{ id, url }]
-  const [pendingUrls, setPendingUrls] = useState([]);
-  const [urlDraft, setUrlDraft] = useState('');
-  // running_total_cost_usd off the latest `done` frame (or the history when
-  // a thread is reopened).
-  const [spend, setSpend] = useState(null);
-
-  // The artifact panel. `outputs` is the thread's whole output list, newest
-  // first, as read from `GET /threads/{id}/outputs`:
-  // [{ file_name, mime_type }]. `selectedFile` is the file_name currently
-  // shown. `outputsRevision` bumps every time that list is re-read after a
-  // turn ends — a rebuild keeps the same `file_name`, so this is what tells
-  // the panel to re-fetch a preview that otherwise looks unchanged.
+  const [stopping, setStopping] = useState(false);
+  const [drag, setDrag] = useState(false);
+  const [toast, setToast] = useState(null);
+  const [scrolled, setScrolled] = useState(false);
+  // Welcome-screen setup, read when the first message creates the thread (#346).
+  const [accountName, setAccountName] = useState('');
+  const [memorySelection, setMemorySelection] = useState(undefined);
+  // The preview panel.
   const [outputs, setOutputs] = useState([]);
   const [selectedFile, setSelectedFile] = useState(null);
   const [outputsRevision, setOutputsRevision] = useState(0);
   const [panelOpen, setPanelOpen] = useState(readPanelOpen);
 
   const abortRef = useRef(null);
+  const curRef = useRef(null);
   const scrollRef = useRef(null);
-  // Mirrors `threadId` for the async output-list read in
-  // `refreshOutputsAfterTurn`, which can resolve after the user has already
-  // reset to a different (or no) thread.
-  const threadIdRef = useRef(null);
+  const pinnedRef = useRef(true);
+  const inputRef = useRef(null);
+  const pickerRef = useRef(null);
+  const toastTimer = useRef(null);
+  const stoppingRef = useRef(false);
 
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages, busy]);
+    curRef.current = cur;
+  }, [cur]);
 
   useEffect(() => {
     writePanelOpen(panelOpen);
   }, [panelOpen]);
 
   useEffect(() => {
-    threadIdRef.current = threadId;
-  }, [threadId]);
+    syncThreads();
+    return () => abortRef.current?.abort();
+  }, []);
 
-  // Replace the output list, keeping the selection where it still exists.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
+  }, [feed, card]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 216)}px`;
+  }, [input]);
+
+  function showToast(message, ms = 3800) {
+    setToast(message);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), ms);
+  }
+
+  function onScroll() {
+    const el = scrollRef.current;
+    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+    setScrolled(el.scrollTop > 4);
+  }
+
+  async function syncThreads() {
+    try {
+      const rows = await listForecastThreads();
+      setThreads((prev) => {
+        const seen = new Set(rows.map((r) => r.thread_id));
+        // A thread created this session may not be listed yet; keep it.
+        return [...prev.filter((t) => !seen.has(t.thread_id) && t.local), ...rows];
+      });
+    } catch {
+      /* the list is a convenience; the chat works without it */
+    }
+  }
+
   function applyOutputs(next) {
     setOutputs(next);
     setSelectedFile((current) =>
-      current && next.some((o) => o.file_name === current)
-        ? current
-        : next[0]?.file_name || null,
+      current && next.some((o) => o.file_name === current) ? current : next[0]?.file_name || null,
     );
   }
 
-  function showArtifact(file_name) {
-    setSelectedFile(file_name);
+  function showArtifact(fileName) {
+    setSelectedFile(fileName);
     setPanelOpen(true);
   }
 
-  // Open a thread — fresh or existing. The server holds the conversation,
-  // so earlier turns come back from GET /history and the thread's files
-  // come back separately from `listForecastOutputs`; `note` is shown first
-  // when there is something to say about how the thread was reached.
-  async function openThread(tid, note) {
-    setThreadId(tid);
-    setMessages(note ? [systemNoteMessage(note)] : []);
+  async function refreshOutputs(tid) {
+    try {
+      const d = await getForecastThread(tid);
+      if (curRef.current?.id !== tid) return;
+      applyOutputs((d.outputs || []).map(toOutput));
+      setOutputsRevision((r) => r + 1);
+    } catch {
+      /* the panel keeps what it had */
+    }
+  }
+
+  function resetView() {
+    abortRef.current?.abort(); // stops watching only; a running turn carries on server-side
+    setFeed([]);
+    setCard(null);
+    setPending([]);
     setOutputs([]);
     setSelectedFile(null);
-    setSpend(null);
-    try {
-      const history = await getForecastHistory(tid);
-      setMessages((prev) => [...historyToMessages(history), ...prev]);
-      if (typeof history?.total_cost_usd === 'number') setSpend(history.total_cost_usd);
-    } catch (e) {
-      setMessages((prev) => [
-        ...prev,
-        systemNoteMessage(`Could not load this thread's earlier turns: ${e.message}`, true),
-      ]);
-    }
-    // History no longer carries the output list (2026-09-02) — seed the
-    // panel from its own GET. Do NOT append chat cards for these: they
-    // belong to past turns, and the history's own messages already render
-    // whatever the agent said about them. A listing failure must not break
-    // the reopened thread; the panel is simply empty until the next turn.
-    try {
-      const { outputs: list } = await listForecastOutputs(tid);
-      applyOutputs(list || []);
-    } catch (e) {
-      console.error('forecast-agent: failed to list outputs for thread', tid, e);
-    }
   }
 
-  async function start() {
-    const tid = threadInput.trim();
-    if (!FORECAST_THREAD_ID_RE.test(tid)) {
-      setStartError(
-        'Thread id must start with a letter or digit and use only letters, digits, dots, dashes and underscores (max 128 chars).',
-      );
-      return;
-    }
-    if (!foundationThreadId) {
-      setStartError('No foundation session is available to link this thread to.');
-      return;
-    }
-    setStarting(true);
-    setStartError(null);
+  function newThread() {
+    resetView();
+    setCur(null);
+    curRef.current = null;
+    setAccountName('');
+    setMemorySelection(undefined);
+    inputRef.current?.focus();
+  }
+
+  async function openThread(t) {
+    resetView();
+    const opened = { id: t.thread_id, title: t.title || t.thread_id };
+    setCur(opened);
+    curRef.current = opened;
     try {
-      await initForecastThread({
-        thread_id: tid,
-        foundation_thread_id: foundationThreadId,
-      });
-      await openThread(tid);
-    } catch (e) {
-      if (e.status === 'ThreadExistsError') {
-        await openThread(tid, `Opened existing thread ${tid}.`);
-      } else {
-        setStartError(e.message || 'Failed to start the forecast thread.');
+      const d = await getForecastThread(opened.id);
+      if (curRef.current?.id !== opened.id) return; // the user moved on while we fetched
+      const { items, openTurn, running } = replayThread(d);
+      setFeed(items);
+      if (openTurn) {
+        const turn = items.find((i) => i.key === openTurn);
+        setCard(openCard(openTurn, turn.qs.questions));
       }
-    } finally {
-      setStarting(false);
-    }
-  }
-
-  function addPendingUrl() {
-    const url = urlDraft.trim();
-    if (!isLikelyUrl(url)) return;
-    setPendingUrls((prev) =>
-      prev.some((p) => p.url === url) ? prev : [...prev, { id: newId(), url }],
-    );
-    setUrlDraft('');
-  }
-
-  function removePendingUrl(id) {
-    setPendingUrls((prev) => prev.filter((p) => p.id !== id));
-  }
-
-  // Called once per turn, after the turn is over, with the thread's whole
-  // output list read back from `GET /threads/{id}/outputs` — outputs no
-  // longer ride the `done`/`error` frames themselves. Updates the panel and
-  // appends one card per file to the turn's assistant message — whatever
-  // the backend sends, the screen just shows. Bumping `outputsRevision`
-  // unconditionally (even on an empty list) is what lets the panel notice a
-  // file rebuilt under the same name.
-  function handleOutputs(assistantMsgId, list) {
-    applyOutputs(list);
-    setOutputsRevision((r) => r + 1);
-    if (list.length === 0) return;
-    setMessages((prev) => appendToAssistant(prev, assistantMsgId, (parts) => [
-      ...parts,
-      ...list.map((o) => ({ type: 'output_file', file_name: o.file_name, mime_type: o.mime_type })),
-    ]));
-  }
-
-  // The one place a turn's files are discovered now that they no longer
-  // ride the SSE frames — called from `send()`'s `finally` block whatever
-  // the turn's outcome (success, error frame, thrown exception, or
-  // cancellation). `forTid` is captured at the top of that turn's `send()`
-  // call; the guard against `threadIdRef` drops a stale reply that resolves
-  // after the user has already reset to a different thread. A listing
-  // failure must not disturb the turn's own rendering — it just logs and
-  // leaves the previous list standing.
-  async function refreshOutputsAfterTurn(forTid, assistantMsgId) {
-    if (!forTid) return;
-    try {
-      const { outputs: list } = await listForecastOutputs(forTid);
-      if (threadIdRef.current !== forTid) return;
-      handleOutputs(assistantMsgId, list || []);
+      applyOutputs((d.outputs || []).map(toOutput));
+      setOutputsRevision((r) => r + 1);
+      const firstMessage = (d.turns || [])[0]?.user_message;
+      if (firstMessage && opened.title === opened.id) setCur({ ...opened, title: titleFrom(firstMessage) });
+      if (d.status === 'busy') attachLive(opened.id);
     } catch (e) {
-      console.error('forecast-agent: failed to list outputs after turn', e);
+      showToast(`Could not load thread: ${e.message}`);
     }
   }
 
-  async function send() {
-    const trimmed = input.trim();
-    if ((!trimmed && pendingUrls.length === 0) || busy || !threadId) return;
-
-    // Snapshot the staged URLs and clear the tray — they belong to THIS
-    // turn only. The backend keeps the files on the thread afterwards,
-    // so a later turn never needs to re-attach them.
-    const turnUrls = pendingUrls;
-    setPendingUrls([]);
-
-    const userParts = [];
-    if (trimmed) userParts.push({ type: 'text', text: trimmed });
-    for (const p of turnUrls) {
-      userParts.push({
-        type: 'attachment',
-        url: p.url,
-        name: fileNameFromUrl(p.url),
-      });
+  async function removeThread(t) {
+    if (!window.confirm(`Delete “${t.title || t.thread_id}” and its files?`)) return;
+    try {
+      await deleteForecastThread(t.thread_id);
+    } catch (e) {
+      showToast(e.message);
+      return;
     }
+    setThreads((prev) => prev.filter((x) => x.thread_id !== t.thread_id));
+    if (curRef.current?.id === t.thread_id) newThread();
+    showToast('Thread deleted');
+  }
 
-    const userMsg = { id: newId(), role: 'user', parts: userParts };
-    const assistantMsg = { id: newId(), role: 'assistant', parts: [] };
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
-    setInput('');
+  // Feed one stream into a turn. A `questions` frame opens its card.
+  async function consume(frames, turnKey) {
+    for await (const frame of frames) {
+      setFeed((prev) => updateTurn(prev, turnKey, (turn) => applyFrame(turn, frame)));
+      if (frame.type === 'questions') setCard(openCard(turnKey, frame.questions || []));
+    }
+  }
+
+  function finishTurn(turnKey, tid) {
+    setFeed((prev) => updateTurn(prev, turnKey, (turn) => ({ ...turn, live: false })));
+    setBusy(false);
+    setStopping(false);
+    stoppingRef.current = false;
+    abortRef.current = null;
+    syncThreads();
+    if (tid) refreshOutputs(tid);
+  }
+
+  // A page reloaded mid-turn: the server replays what the turn emitted, then streams the rest.
+  async function attachLive(tid) {
+    const turn = newTurn(true);
+    setFeed((prev) => [...prev, turn]);
     setBusy(true);
-
     const controller = new AbortController();
     abortRef.current = controller;
-
     try {
-      for await (const evt of streamForecastTurn({
-        thread_id: threadId,
-        user_message: trimmed || '(file attachment)',
-        attachment_urls: turnUrls.map((p) => p.url),
-        signal: controller.signal,
-      })) {
-        if (evt.type === 'text_delta') {
-          setMessages((prev) => appendToAssistant(prev, assistantMsg.id, (parts) => {
-            const last = parts[parts.length - 1];
-            if (last && last.type === 'text') {
-              return [
-                ...parts.slice(0, -1),
-                { ...last, text: last.text + evt.content },
-              ];
-            }
-            return [...parts, { type: 'text', text: evt.content }];
-          }));
-        } else if (evt.type === 'tool_use') {
-          setMessages((prev) => appendToAssistant(prev, assistantMsg.id, (parts) => [
-            ...parts,
-            { type: 'tool_use', id: evt.id, name: evt.name, input: evt.input },
-          ]));
-        } else if (evt.type === 'tool_result') {
-          setMessages((prev) => appendToAssistant(prev, assistantMsg.id, (parts) => {
-            const idx = parts.findIndex(
-              (p) => p.type === 'tool_use' && p.id === evt.tool_use_id,
-            );
-            if (idx === -1) {
-              return [
-                ...parts,
-                {
-                  type: 'tool_result',
-                  tool_use_id: evt.tool_use_id,
-                  content: evt.content,
-                  is_error: evt.is_error,
-                },
-              ];
-            }
-            const next = [...parts];
-            next[idx] = {
-              ...next[idx],
-              result: { content: evt.content, is_error: evt.is_error },
-            };
-            return next;
-          }));
-        } else if (evt.type === 'text_final') {
-          // Canonical aggregated text — already shown via `text_delta`.
-        } else if (evt.type === 'done') {
-          if (typeof evt.running_total_cost_usd === 'number') {
-            setSpend(evt.running_total_cost_usd);
-          }
-          if (evt.subtype !== 'success') {
-            setMessages((prev) => appendToAssistant(prev, assistantMsg.id, (parts) => [
-              ...parts,
-              {
-                type: 'system_note',
-                text: `Stopped: ${evt.subtype}${
-                  typeof evt.total_cost_usd === 'number'
-                    ? ` · $${evt.total_cost_usd.toFixed(4)}`
-                    : ''
-                } · ${evt.num_turns} turns`,
-              },
-            ]));
-          }
-        } else if (evt.type === 'error') {
-          // Every runtime failure — an attachment refusal (the message
-          // names the file), a busy thread, a timeout, a crashed turn —
-          // lands here as a plain message. The error frame carries no
-          // output list any more (2026-09-02) — a turn that died may still
-          // have written files, and the `finally` block below reads them
-          // back with `listForecastOutputs`, same as a successful turn.
-          setMessages((prev) => appendToAssistant(prev, assistantMsg.id, (parts) => [
-            ...parts,
-            { type: 'system_note', text: `Error: ${evt.message}`, error: true },
-          ]));
-        }
-      }
+      await consume(streamForecastLive({ thread_id: tid, signal: controller.signal }), turn.key);
     } catch (e) {
-      if (e.name !== 'AbortError') {
-        setMessages((prev) => appendToAssistant(prev, assistantMsg.id, (parts) => [
-          ...parts,
-          { type: 'system_note', text: `Stream failed: ${e.message}`, error: true },
-        ]));
+      if (e.httpStatus === 409) {
+        setFeed((prev) => prev.filter((i) => i.key !== turn.key));
+        pollUntilIdle(tid);
+      } else if (e.name === 'AbortError') {
+        setFeed((prev) => [...prev, errorItem('Stopped watching', 'aborted', 'The turn keeps running on the server — reopen this thread to see the result.')]);
+      } else {
+        setFeed((prev) => [...prev, errorItem('Could not re-attach', 'client_error', e.message)]);
       }
     } finally {
-      setBusy(false);
-      abortRef.current = null;
-      // The turn is over, whatever its outcome (success, error frame,
-      // thrown exception, or cancellation) — outputs no longer ride the SSE
-      // frames, so this is the one place that reads a turn's files back.
-      refreshOutputsAfterTurn(threadId, assistantMsg.id);
+      finishTurn(turn.key, tid);
     }
   }
 
-  function cancel() {
+  // The turn runs in another server process: wait for it, then reload the thread.
+  function pollUntilIdle(tid) {
+    showToast('The turn is running on another server process — waiting for it to finish…', 5000);
+    const tick = async () => {
+      if (curRef.current?.id !== tid) return;
+      try {
+        const d = await getForecastThread(tid);
+        if (d.status !== 'busy') {
+          openThread({ thread_id: tid, title: curRef.current.title });
+          return;
+        }
+      } catch {
+        /* try again */
+      }
+      setTimeout(tick, 5000);
+    };
+    setTimeout(tick, 5000);
+  }
+
+  async function ensureThread() {
+    if (curRef.current) return curRef.current;
+    const id = newThreadId();
+    await initForecastThread({
+      thread_id: id,
+      account_name: accountName.trim() || undefined,
+      foundation_thread_id: foundationThreadId || undefined,
+      memory_selection: memorySelection,
+    });
+    const created = { id, title: 'New analysis' };
+    setCur(created);
+    curRef.current = created;
+    setThreads((prev) => [{ thread_id: id, title: created.title, status: 'idle', local: true }, ...prev]);
+    return created;
+  }
+
+  function addFiles(files) {
+    const bad = files.filter((f) => !SUPPORTED_FILE.test(f.name));
+    const ok = files.filter((f) => SUPPORTED_FILE.test(f.name));
+    if (bad.length) showToast(`Not supported: ${bad.map((f) => f.name).join(', ')}`);
+    if (ok.length) setPending((prev) => [...prev, ...ok.map((file) => ({ key: newKey(), file, up: false }))]);
+  }
+
+  async function send(extra = {}) {
+    const text = input.trim();
+    let gapAnswers = Array.isArray(extra.gap_answers) ? extra.gap_answers : null;
+    if (busy || (!text && !pending.length && !gapAnswers)) return;
+
+    // A typed reply while questions are open closes the card: only the options the
+    // user actually touched are sent; the rest stay open on the thread.
+    if (card) {
+      if (!gapAnswers) gapAnswers = cardAnswers(card, true);
+      const closed = card;
+      setFeed((prev) => [
+        ...updateTurn(prev, closed.turnKey, (turn) => ({ ...turn, qsState: 'settled', qsAnswers: gapAnswers })),
+        answersItem(closed.questions, gapAnswers),
+      ]);
+      setCard(null);
+    }
+
+    setBusy(true);
+    const attached = pending;
+    let turnKey = null;
+    let tid = null;
+    try {
+      const thread = await ensureThread();
+      tid = thread.id;
+      if (attached.length) {
+        setPending((prev) => prev.map((p) => ({ ...p, up: true })));
+        await uploadForecastFiles(tid, attached.map((p) => p.file));
+      }
+      if (text || attached.length) {
+        setFeed((prev) => [...prev, userItem(text, attached.map((p) => ({ name: p.file.name, size: p.file.size })))]);
+      }
+      setInput('');
+      setPending([]);
+      if (thread.title === 'New analysis' && text) {
+        const titled = { ...thread, title: titleFrom(text) };
+        setCur(titled);
+        curRef.current = titled;
+        setThreads((prev) => prev.map((t) => (t.thread_id === tid ? { ...t, title: titled.title } : t)));
+      }
+      pinnedRef.current = true;
+
+      const turn = newTurn(true);
+      turnKey = turn.key;
+      setFeed((prev) => [...prev, turn]);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      await consume(
+        streamForecastTurn({
+          thread_id: tid,
+          user_message: text || (attached.length ? FILES_ONLY_MESSAGE : undefined),
+          gap_answers: gapAnswers || undefined,
+          signal: controller.signal,
+        }),
+        turn.key,
+      );
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        setFeed((prev) => [...prev, errorItem('Stopped watching', 'aborted', 'The turn keeps running on the server — reopen this thread to see the result.')]);
+      } else {
+        setPending((prev) => prev.map((p) => ({ ...p, up: false })));
+        setFeed((prev) => [...prev, errorItem('Could not send', 'client_error', e.message)]);
+      }
+    } finally {
+      finishTurn(turnKey, tid);
+      inputRef.current?.focus();
+    }
+  }
+
+  // Stop the turn, not merely the watching: the interrupt lets the agent wind
+  // down and the open stream still delivers its `done`. Detaching is the
+  // fallback, and a second press detaches too.
+  async function stop() {
+    if (!busy) return;
+    if (!stoppingRef.current && curRef.current) {
+      stoppingRef.current = true;
+      setStopping(true);
+      showToast('Stopping the turn…', 4000);
+      try {
+        const r = await interruptForecastTurn(curRef.current.id);
+        if (r.interrupted) return;
+      } catch {
+        /* fall through to detaching */
+      }
+    }
     abortRef.current?.abort();
   }
 
-  function resetThread() {
-    cancel();
-    setThreadId(null);
-    setThreadInput(newThreadId());
-    setStartError(null);
-    setMessages([]);
-    setPendingUrls([]);
-    setUrlDraft('');
-    setSpend(null);
-    setOutputs([]);
-    setSelectedFile(null);
+  function setPick(questionId, value, fromUser) {
+    setCard((c) => ({
+      ...c,
+      picks: { ...c.picks, [questionId]: value || undefined },
+      explicit: fromUser ? { ...c.explicit, [questionId]: true } : c.explicit,
+    }));
   }
 
-  const hasOutputs = Boolean(threadId) && outputs.length > 0;
-  const panelExpanded = hasOutputs && panelOpen;
+  const hasOutputs = Boolean(cur) && outputs.length > 0;
+  const canSend = busy || Boolean(input.trim() || pending.length);
 
   return (
     <div className="h-screen flex bg-ink-50 dark:bg-slate-950">
@@ -544,285 +692,625 @@ export default function ForecastAgentScreen({
         onNewProject={onNewProject}
         hideFoundation={hideFoundation}
       />
-      <main className="flex-1 flex flex-col min-w-0">
-        <header className="h-14 px-6 flex items-center justify-between border-b border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-          <div>
-            <h1 className="text-[15px] font-semibold text-ink-900 dark:text-slate-100">
-              Forecast Agent
-            </h1>
-            <div className="text-[11px] text-ink-400 dark:text-slate-500">
-              {threadId
-                ? `Thread ${threadId.slice(0, 8)}…${
-                    typeof spend === 'number' ? ` · $${spend.toFixed(4)} spent` : ''
-                  }${outputs.length > 0 ? ` · ${outputs.length} file${outputs.length === 1 ? '' : 's'}` : ''}`
-                : 'New thread'}
+      <div className={`fc-root flex-1${rail ? ' fc-rail' : ''}`}>
+        <aside className="fc-side">
+          <div className="fc-side-head">
+            <div className="fc-mark">G</div>
+            <div className="fc-brand">
+              Growvana<small>Forecasting</small>
             </div>
           </div>
-          {threadId && (
-            <button
-              type="button"
-              onClick={resetThread}
-              disabled={busy}
-              className="text-[12px] px-3 py-1.5 rounded-md border border-ink-200 dark:border-slate-700 text-ink-600 dark:text-slate-300 hover:bg-ink-50 dark:hover:bg-slate-800 disabled:opacity-50"
-            >
-              New thread
-            </button>
-          )}
-        </header>
-
-        {!threadId ? (
-          <StartCard
-            threadInput={threadInput}
-            onThreadInput={setThreadInput}
-            onStart={start}
-            starting={starting}
-            error={startError}
-          />
-        ) : (
-          <>
-            <div className="flex-1 flex min-h-0">
-              <div
-                ref={scrollRef}
-                className={[
-                  'overflow-auto px-6 py-6 min-w-0',
-                  panelExpanded ? 'flex-1 border-r border-ink-200 dark:border-slate-800' : 'flex-1',
-                ].join(' ')}
-              >
-                <div className={panelExpanded ? 'flex flex-col gap-4' : 'max-w-3xl mx-auto flex flex-col gap-4'}>
-                  {messages.length === 0 && <EmptyState />}
-                  {messages.map((m) => (
-                    <MessageBubble
-                      key={m.id}
-                      message={m}
-                      onOpenArtifact={showArtifact}
-                      threadId={threadId}
-                    />
-                  ))}
-                  {busy && (
-                    <div className="text-[12px] text-ink-400 dark:text-slate-500 italic">
-                      Forecast agent working…
-                    </div>
-                  )}
-                </div>
-              </div>
-              {hasOutputs && panelOpen && (
-                <ArtifactPanel
-                  outputs={outputs}
-                  selectedFile={selectedFile}
-                  onSelect={showArtifact}
-                  onCollapse={() => setPanelOpen(false)}
-                  threadId={threadId}
-                  busy={busy}
-                  refreshTick={outputsRevision}
-                />
-              )}
-              {hasOutputs && !panelOpen && (
-                <ArtifactRail
-                  outputs={outputs}
-                  selectedFile={selectedFile}
-                  onExpand={() => setPanelOpen(true)}
-                  onSelect={showArtifact}
-                />
-              )}
-            </div>
-
-            <footer className="border-t border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-3">
-              <div className="max-w-3xl mx-auto flex flex-col gap-2">
-                {pendingUrls.length > 0 && (
-                  <PendingUrlStrip urls={pendingUrls} onRemove={removePendingUrl} />
-                )}
-                <div className="flex gap-2 items-center">
-                  <span className="text-ink-400 dark:text-slate-500">
-                    <IconLink width={14} height={14} />
-                  </span>
-                  <input
-                    value={urlDraft}
-                    onChange={(e) => setUrlDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        addPendingUrl();
-                      }
-                    }}
-                    placeholder="Attach a file by URL (https://…) — sales exports, PO history, price lists"
-                    className="flex-1 rounded-md border border-ink-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-[12px] text-ink-900 dark:text-slate-100 placeholder:text-ink-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-brand-500"
-                    disabled={busy}
-                  />
-                  <button
-                    type="button"
-                    onClick={addPendingUrl}
-                    disabled={busy || !isLikelyUrl(urlDraft)}
-                    className="text-[12px] px-3 py-1.5 rounded-md border border-ink-200 dark:border-slate-700 text-ink-600 dark:text-slate-300 hover:bg-ink-50 dark:hover:bg-slate-800 disabled:opacity-40"
-                  >
-                    Add file
-                  </button>
-                </div>
-                <div className="flex gap-2 items-end">
-                  <textarea
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        send();
-                      }
-                    }}
-                    placeholder="Ask the forecast agent (Enter to send, Shift+Enter for a new line)…"
-                    rows={2}
-                    className="flex-1 resize-none rounded-md border border-ink-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-[13px] text-ink-900 dark:text-slate-100 placeholder:text-ink-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-brand-500"
-                    disabled={busy}
-                  />
-                  {busy ? (
-                    <button
-                      type="button"
-                      onClick={cancel}
-                      className="h-[46px] px-4 rounded-md bg-rose-600 text-white text-[13px] font-medium hover:bg-rose-700"
-                    >
-                      Cancel
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={send}
-                      disabled={!input.trim() && pendingUrls.length === 0}
-                      className="h-[46px] px-4 rounded-md bg-brand-600 text-white text-[13px] font-medium hover:bg-brand-700 disabled:opacity-50"
-                    >
-                      Send
-                    </button>
-                  )}
-                </div>
-              </div>
-            </footer>
-          </>
-        )}
-      </main>
-    </div>
-  );
-}
-
-function appendToAssistant(messages, id, transform) {
-  return messages.map((m) =>
-    m.id === id && m.role === 'assistant' ? { ...m, parts: transform(m.parts) } : m,
-  );
-}
-
-function StartCard({ threadInput, onThreadInput, onStart, starting, error }) {
-  return (
-    <div className="flex-1 overflow-auto px-6 py-10">
-      <div className="mx-auto w-full max-w-md flex flex-col gap-5">
-        <div className="rounded-xl border border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-6">
-          <div className="text-[15px] font-semibold text-ink-900 dark:text-slate-100 mb-1">
-            Start a forecast thread
-          </div>
-          <p className="text-[12.5px] text-ink-500 dark:text-slate-400 leading-relaxed mb-4">
-            One thread is one continuous forecasting conversation for one brand.
-            Attach real sales files, agree on a plan in chat, and the agent builds
-            a verified Excel workbook you can read right here beside the conversation.
-            Paste the id of an earlier thread to pick it up where it left off.
-          </p>
-          <label className="block text-[11px] uppercase tracking-wider text-ink-400 dark:text-slate-500 mb-1">
-            Thread id
-          </label>
-          <input
-            value={threadInput}
-            onChange={(e) => onThreadInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                onStart();
-              }
-            }}
-            className="w-full font-mono rounded-md border border-ink-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-[12.5px] text-ink-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-brand-500"
-            disabled={starting}
-          />
-          {error && (
-            <div className="mt-2 text-[12px] text-rose-600 dark:text-rose-400">{error}</div>
-          )}
-          <button
-            type="button"
-            onClick={onStart}
-            disabled={starting || !threadInput.trim()}
-            className="mt-4 w-full h-[40px] rounded-md bg-brand-600 text-white text-[13px] font-medium hover:bg-brand-700 disabled:opacity-50"
-          >
-            {starting ? 'Opening…' : 'Start or open thread'}
+          <button type="button" className="fc-new" onClick={newThread}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>
+            New analysis
           </button>
+          <div className="fc-side-label">Threads</div>
+          <div className="fc-threads">
+            {threads.length === 0 && <div className="fc-side-label">No threads yet</div>}
+            {threads.map((t) => (
+              <div
+                key={t.thread_id}
+                className={`fc-thread${cur?.id === t.thread_id ? ' on' : ''}`}
+                onClick={() => openThread(t)}
+              >
+                <span className="t-name">{t.title || t.thread_id}</span>
+                {t.status === 'busy' && <span className="t-live" title="A turn is running" />}
+                <button
+                  type="button"
+                  className="t-del"
+                  title="Delete thread"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeThread(t);
+                  }}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                </button>
+              </div>
+            ))}
+          </div>
+        </aside>
+
+        <div className="fc-main">
+          <div className={`fc-top${scrolled ? ' scrolled' : ''}`}>
+            <button type="button" className="fc-icon-btn" title="Toggle threads" onClick={() => setRail((r) => !r)}>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M3.5 6h17M3.5 12h17M3.5 18h17" /></svg>
+            </button>
+            <div className="title">
+              {cur ? (
+                <>
+                  {cur.title} <span>· {cur.id}</span>
+                </>
+              ) : (
+                'New analysis'
+              )}
+            </div>
+          </div>
+
+          <div className="fc-scroll" ref={scrollRef} onScroll={onScroll}>
+            {!cur && (
+              <Welcome
+                onStarter={(text) => {
+                  setInput(text);
+                  inputRef.current?.focus();
+                }}
+                accountName={accountName}
+                onAccountName={setAccountName}
+                onMemoryChange={setMemorySelection}
+              />
+            )}
+            {cur && (
+              <div className="fc-feed">
+                {feed.map((item) => (
+                  <FeedItem
+                    key={item.key}
+                    item={item}
+                    card={card && card.turnKey === item.key ? card : null}
+                    busy={busy}
+                    onPick={setPick}
+                    onOther={(qid, shown, text) =>
+                      setCard((c) => ({
+                        ...c,
+                        otherShown: { ...c.otherShown, [qid]: shown },
+                        otherText: { ...c.otherText, [qid]: text },
+                      }))
+                    }
+                    onContinue={() => card && send({ gap_answers: cardAnswers(card, false) })}
+                    onOpenFile={showArtifact}
+                    threadId={cur.id}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="fc-composer-wrap">
+            <div
+              className={`fc-composer${drag ? ' drag' : ''}`}
+              onDragEnter={(e) => {
+                e.preventDefault();
+                setDrag(true);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDrag(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                setDrag(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDrag(false);
+                if (e.dataTransfer?.files?.length) addFiles([...e.dataTransfer.files]);
+              }}
+            >
+              {pending.length > 0 && (
+                <div className="fc-pending">
+                  {pending.map((p) => (
+                    <div key={p.key} className={`fc-pend${p.up ? ' up' : ''}`}>
+                      <span className="p-n">{p.file.name}</span>
+                      <span className="fc-size">{fmtBytes(p.file.size)}</span>
+                      <button
+                        type="button"
+                        className="p-x"
+                        title="Remove"
+                        disabled={p.up}
+                        onClick={() => setPending((prev) => prev.filter((x) => x.key !== p.key))}
+                      >
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="fc-input-row">
+                <button type="button" className="fc-icon-btn" title="Attach exports" onClick={() => pickerRef.current?.click()}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M21.4 11.1l-8.9 8.9a5.6 5.6 0 01-7.9-7.9l8.5-8.5a3.7 3.7 0 015.3 5.3l-8.5 8.5a1.9 1.9 0 01-2.6-2.6l7.8-7.8" /></svg>
+                </button>
+                <textarea
+                  ref={inputRef}
+                  className="fc-input"
+                  rows={1}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      if (!busy) send();
+                    }
+                  }}
+                  placeholder={
+                    card
+                      ? 'Answer above, or reply here — a reply answers the questions too…'
+                      : 'Ask about last week, or ask for a forecast…'
+                  }
+                />
+                <button
+                  type="button"
+                  className={`fc-send${busy ? ' stop' : ''}`}
+                  title={busy ? (stopping ? 'Stopping…' : 'Stop') : 'Send'}
+                  disabled={!canSend}
+                  onClick={() => (busy ? stop() : send())}
+                >
+                  {busy ? (
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+                  ) : (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5" /></svg>
+                  )}
+                </button>
+              </div>
+            </div>
+            <div className="fc-hint">
+              <span>
+                <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline
+              </span>
+              <span>xlsx · xls · csv · pdf · pptx · docx</span>
+              {cur && <span className="tid">{cur.id}</span>}
+            </div>
+          </div>
+          <input
+            ref={pickerRef}
+            type="file"
+            multiple
+            hidden
+            accept={FILE_ACCEPT}
+            onChange={(e) => {
+              addFiles([...e.target.files]);
+              e.target.value = '';
+            }}
+          />
+          <div className={`fc-toast${toast ? ' on' : ''}`}>{toast}</div>
         </div>
+
+        {hasOutputs && panelOpen && (
+          <ArtifactPanel
+            outputs={outputs}
+            selectedFile={selectedFile}
+            onSelect={showArtifact}
+            onCollapse={() => setPanelOpen(false)}
+            threadId={cur.id}
+            busy={busy}
+            refreshTick={outputsRevision}
+          />
+        )}
+        {hasOutputs && !panelOpen && (
+          <ArtifactRail
+            outputs={outputs}
+            selectedFile={selectedFile}
+            onExpand={() => setPanelOpen(true)}
+            onSelect={showArtifact}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-function EmptyState() {
+const BOLT = (
+  <svg className="s-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z" /></svg>
+);
+
+function Welcome({ onStarter, accountName, onAccountName, onMemoryChange }) {
   return (
-    <div className="text-center py-16">
-      <div className="text-[14px] font-semibold text-ink-700 dark:text-slate-200 mb-1">
-        Forecast Agent
-      </div>
-      <p className="text-[13px] text-ink-500 dark:text-slate-400 max-w-md mx-auto">
-        Sales forecasting for 1P Vendor Central, grounded in your real files.
-        Attach exports by URL, describe what you need, confirm the plan the
-        agent proposes in chat — the finished workbook opens in a panel beside
-        this conversation and updates whenever the agent revises it.
+    <div className="fc-welcome">
+      <h1>
+        Your Amazon <em>forecasting</em> analyst.
+      </h1>
+      <p>
+        Send Vendor Central or Seller Central exports and ask in your own words. I read the files,
+        choose a method, and build the workbook.
       </p>
-      <div className="mt-6 flex flex-wrap justify-center gap-2 text-[12px] text-ink-500 dark:text-slate-400">
-        <Suggestion>Attach PO history and ask what it shows</Suggestion>
-        <Suggestion>Build a 12-month sell-in forecast</Suggestion>
-        <Suggestion>What files do you need from me?</Suggestion>
+      <div className="fc-starters">
+        {STARTERS.map(([title, detail]) => (
+          <button key={title} type="button" className="fc-starter" onClick={() => onStarter(`${title} — ${detail}`)}>
+            {BOLT}
+            <span>
+              <b>{title}</b>
+              {detail}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="fc-setup">
+        <label htmlFor="fc-account">Account name (optional)</label>
+        <input
+          id="fc-account"
+          type="text"
+          value={accountName}
+          placeholder="e.g. Naturade"
+          onChange={(e) => onAccountName(e.target.value)}
+        />
+        <MemoryPicker className="mt-4" onChange={onMemoryChange} />
       </div>
     </div>
   );
 }
 
-function Suggestion({ children }) {
+function MarkdownLink({ node, ...props }) {
+  return <a {...props} target="_blank" rel="noreferrer" />;
+}
+
+const MARKDOWN_COMPONENTS = { a: MarkdownLink };
+
+function Prose({ raw, caret }) {
   return (
-    <span className="px-3 py-1 rounded-full border border-ink-200 dark:border-slate-700 bg-white dark:bg-slate-900">
-      {children}
+    <div className="fc-prose">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+        {raw}
+      </ReactMarkdown>
+      {caret && <span className="fc-caret" />}
+    </div>
+  );
+}
+
+function FileChip({ name, size }) {
+  return (
+    <span className="fc-att">
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M14 2.5H6.5A1.5 1.5 0 005 4v16a1.5 1.5 0 001.5 1.5h11A1.5 1.5 0 0019 20V7.5z" /><path d="M14 2.5V8h5" /></svg>
+      <span>{name}</span>
+      {size != null && <span className="fc-size">{fmtBytes(size)}</span>}
     </span>
   );
 }
 
-function PendingUrlStrip({ urls, onRemove }) {
+function FeedItem({ item, card, busy, onPick, onOther, onContinue, onOpenFile, threadId }) {
+  if (item.kind === 'meta') {
+    return (
+      <div className="fc-turn">
+        <div className="fc-usage">
+          <span><b>status</b> {item.status}</span>
+          <span><b>turns</b> {item.turns}</span>
+          <span><b>spent</b> ${item.spent.toFixed(2)}</span>
+          <span><b>files in</b> {item.filesIn}</span>
+          <span><b>files out</b> {item.filesOut}</span>
+        </div>
+      </div>
+    );
+  }
+  if (item.kind === 'user') {
+    return (
+      <div className="fc-from-user">
+        <div className="fc-bubble">
+          {item.text}
+          {item.files.length > 0 && (
+            <div className="fc-atts">
+              {item.files.map((f, i) => (
+                <FileChip key={i} name={f.name} size={f.size} />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+  if (item.kind === 'answers') {
+    return (
+      <div className="fc-from-user">
+        <div className="fc-bubble fc-ans">
+          {item.questions.length === 0 && <div className="ans-l">Go ahead with these.</div>}
+          {item.questions.map((q, i) => {
+            const a = (item.answers[i] || []).filter(Boolean);
+            return (
+              <div key={q.id || i} className="ans-l">
+                <span className="ans-k">{q.gap || `Q${i + 1}`}</span>
+                <span className={a.length ? undefined : 'ans-open'}>{a.length ? a.join(', ') : 'not answered'}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+  if (item.kind === 'error') {
+    return <ErrCard status={item.status} code={item.code} message={item.message} />;
+  }
   return (
-    <div className="flex flex-wrap gap-1.5">
-      {urls.map((p) => (
-        <span
-          key={p.id}
-          title={p.url}
-          className="inline-flex items-center gap-1.5 max-w-[280px] rounded-md border border-ink-200 dark:border-slate-700 bg-ink-50 dark:bg-slate-800 px-2 py-1 text-[11.5px] text-ink-600 dark:text-slate-300"
-        >
-          <IconLink width={12} height={12} />
-          <span className="truncate">{fileNameFromUrl(p.url)}</span>
-          <button
-            type="button"
-            onClick={() => onRemove(p.id)}
-            className="text-ink-400 dark:text-slate-500 hover:text-ink-700 dark:hover:text-slate-200"
-            aria-label="Remove attachment"
-          >
-            ×
-          </button>
-        </span>
-      ))}
+    <AssistantTurn
+      turn={item}
+      card={card}
+      busy={busy}
+      onPick={onPick}
+      onOther={onOther}
+      onContinue={onContinue}
+      onOpenFile={onOpenFile}
+      threadId={threadId}
+    />
+  );
+}
+
+function AssistantTurn({ turn, card, busy, onPick, onOther, onContinue, onOpenFile, threadId }) {
+  const blocks = turn.blocks;
+  const lastIndex = blocks.length - 1;
+  return (
+    <div className="fc-turn">
+      <div className="fc-who">
+        <span className="dot" />
+        Analyst
+      </div>
+      {blocks.length === 0 && turn.live && <Prose raw="" caret />}
+      {blocks.map((b, i) => {
+        const isLast = i === lastIndex;
+        if (b.type === 'prose') return <Prose key={i} raw={b.raw} caret={turn.live && isLast} />;
+        if (b.type === 'acts') return <ActsCard key={i} items={b.items} working={turn.live && isLast} />;
+        if (b.type === 'file') return <FileCard key={i} file={b.file} threadId={threadId} onOpen={onOpenFile} />;
+        if (b.type === 'error') return <ErrCard key={i} status={b.status} code={b.code} message={b.message} />;
+        return null;
+      })}
+      {turn.qs && (
+        <QuestionsCard
+          qs={turn.qs}
+          settled={turn.qsState === 'settled' || !card}
+          answers={turn.qsAnswers}
+          card={card}
+          busy={busy}
+          onPick={onPick}
+          onOther={onOther}
+          onContinue={onContinue}
+        />
+      )}
+      {turn.usage && <UsageRow usage={turn.usage} />}
     </div>
   );
 }
 
-// ---- The artifact panel ---------------------------------------------------
-//
-// Every output is `{ file_name, mime_type }` — no URL of any kind. A file's
-// bytes come only from `forecastOutputUrl(threadId, file_name)`, the
-// backend's own download-by-name route, and every renderer below either
-// points an iframe at that route or fetches it.
+function ActsCard({ items, working }) {
+  const [open, setOpen] = useState(false);
+  const last = items[items.length - 1];
+  const now = working
+    ? last.denied
+      ? `Refused: ${last.label}`
+      : last.label
+    : `${items.length} step${items.length === 1 ? '' : 's'}`;
+  return (
+    <div className={`fc-acts${open ? ' open' : ''}`}>
+      <button type="button" className="fc-acts-head" onClick={() => setOpen((o) => !o)}>
+        <span className="caret-i">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M9 5l7 7-7 7" /></svg>
+        </span>
+        {working && <span className="fc-spin" />}
+        <span className="now">{now}</span>
+        <span className="n">{items.length}</span>
+      </button>
+      {open && (
+        <div className="fc-acts-body">
+          {items.map((it, i) => (
+            <div key={i} className={`fc-act${it.denied ? ' denied' : ''}`}>
+              <span className="fc-act-t">{it.tool.replace(/^mcp__growvana__/, '')}</span>
+              <div className="fc-act-w">
+                <div className="fc-act-l">{it.label}</div>
+                {it.summary && <div className="fc-act-c">{it.summary}</div>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
-// The collapsed panel: a narrow rail with one icon per output. Clicking an
-// icon expands the panel on that file.
+// A deliverable: clicking the card opens it in the preview panel; the arrow downloads it.
+function FileCard({ file, threadId, onOpen }) {
+  const url = forecastOutputUrl(threadId, file.name);
+  return (
+    <div className="fc-file" role="button" tabIndex={0} onClick={() => onOpen(file.name)} onKeyDown={(e) => e.key === 'Enter' && onOpen(file.name)}>
+      <span className="f-ico">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M14 2.5H6.5A1.5 1.5 0 005 4v16a1.5 1.5 0 001.5 1.5h11A1.5 1.5 0 0019 20V7.5z" /><path d="M14 2.5V8h5M8.5 13h7M8.5 17h4.5" /></svg>
+      </span>
+      <div className="f-w">
+        <div className="f-n">{file.name}</div>
+        <div className="f-d">{file.description || (file.kind || 'deliverable').replace(/_/g, ' ')}</div>
+      </div>
+      <span className="f-s">{fmtBytes(file.size_bytes || 0)}</span>
+      <a className="f-dl" href={url} download={file.name} title="Download" onClick={(e) => e.stopPropagation()}>
+        <IconDownload width={15} height={15} />
+      </a>
+    </div>
+  );
+}
+
+function BriefBlock({ cls, title, lines }) {
+  return (
+    <div className={`fc-brief-b ${cls}`}>
+      <div className="fc-brief-h">{title}</div>
+      <ul>
+        {lines.map((t, i) => (
+          <li key={i}>{t}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// The intent brief and its questions. Open: the recommended option preselected
+// and tagged, "Other…" for a typed answer, Continue / "Go with these" sending
+// the picks. Closed: only what was chosen, or a note that nothing was.
+function QuestionsCard({ qs, settled, answers, card, busy, onPick, onOther, onContinue }) {
+  const { questions, brief } = qs;
+  const understanding = brief.understanding || [];
+  const assumptions = brief.assumptions || [];
+  const missing = brief.missing || [];
+  const hasBrief = understanding.length || assumptions.length || missing.length;
+  const anyAnswer = (answers || []).some((a) => (a || [])[0]);
+  const count = questions.length ? `${questions.length} question${questions.length === 1 ? '' : 's'}` : 'nothing to decide';
+  const status = settled ? (anyAnswer ? 'answered · ' : 'not answered · ') : '';
+  return (
+    <div className={`fc-qs${settled ? ' settled' : ''}`}>
+      <div className="fc-qs-head">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="12" cy="12" r="9" /><path d="M9.6 9.2a2.5 2.5 0 114.3 1.7c-.9.8-1.9 1.2-1.9 2.4M12 17v.3" /></svg>
+        Before I build this
+        <span className="qs-n">{status + count}</span>
+      </div>
+      {hasBrief ? (
+        <div className="fc-brief">
+          {understanding.length > 0 && <BriefBlock cls="read" title="What I understood" lines={understanding} />}
+          {missing.length > 0 && <BriefBlock cls="miss" title="Not in the files" lines={missing} />}
+          {assumptions.length > 0 && <BriefBlock cls="assume" title="What I'll assume" lines={assumptions} />}
+        </div>
+      ) : null}
+      {questions.map((q, i) => {
+        const options = q.options || [];
+        const chosen = settled ? (answers?.[i] || [])[0] : card?.picks[q.id];
+        const otherShown = !settled && card?.otherShown[q.id];
+        const otherText = card?.otherText[q.id] || '';
+        const otherActive = !settled && chosen && !options.includes(chosen);
+        return (
+          <div key={q.id || i} className="fc-q">
+            <div className="fc-q-gap">
+              <span className="q-n">{`${i + 1}/${questions.length}`}</span>
+              {q.gap || ''}
+            </div>
+            <div className="fc-q-t">{q.question}</div>
+            <div className="fc-opts">
+              {options
+                .filter((o) => !settled || o === chosen)
+                .map((o) => (
+                  <button
+                    key={o}
+                    type="button"
+                    className={`fc-opt${o === chosen ? ' on' : ''}`}
+                    onClick={() => {
+                      if (settled) return;
+                      onOther(q.id, false, otherText);
+                      onPick(q.id, o, true);
+                    }}
+                  >
+                    {o}
+                    {o === q.recommended && !settled && <span className="rec">Recommended</span>}
+                  </button>
+                ))}
+              {settled && chosen && !options.includes(chosen) && (
+                <button type="button" className="fc-opt other on">{chosen}</button>
+              )}
+              {!settled && (
+                <button
+                  type="button"
+                  className={`fc-opt other${otherActive || otherShown ? ' on' : ''}`}
+                  onClick={() => {
+                    onOther(q.id, true, otherText);
+                    onPick(q.id, otherText.trim() || null, true);
+                  }}
+                >
+                  Other…
+                </button>
+              )}
+            </div>
+            {otherShown && (
+              <input
+                className="fc-other-in"
+                placeholder="Type your answer…"
+                maxLength={300}
+                autoFocus
+                value={otherText}
+                onChange={(e) => {
+                  onOther(q.id, true, e.target.value);
+                  onPick(q.id, e.target.value.trim() || null, true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    onContinue();
+                  }
+                }}
+              />
+            )}
+          </div>
+        );
+      })}
+      {settled && questions.length > 0 && !anyAnswer && (
+        <div className="fc-qs-note">Not answered — these are still open, and the agent works from your reply.</div>
+      )}
+      {!settled && (
+        <div className="fc-qs-foot">
+          <button type="button" className="fc-btn" disabled={busy} onClick={onContinue}>
+            {questions.length ? 'Continue' : 'Go'}
+          </button>
+          {questions.length > 0 && (
+            <button type="button" className="fc-btn ghost" disabled={busy} onClick={onContinue}>
+              Go with these
+            </button>
+          )}
+          <span className="fc-q-gap">
+            {questions.length
+              ? "Anything you don't change is sent as the recommended option."
+              : 'Or just tell me what to change.'}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UsageRow({ usage }) {
+  const bits = [];
+  if (usage.turns != null) bits.push(['steps', usage.turns]);
+  if (usage.tool_calls != null) bits.push(['tools', usage.tool_calls]);
+  if (usage.duration_s != null) bits.push(['time', fmtDuration(usage.duration_s)]);
+  if (usage.cost_usd != null) bits.push(['cost', `$${Number(usage.cost_usd).toFixed(4)}`]);
+  const stopped = usage.subtype && usage.subtype !== 'success' ? usage.subtype : null;
+  if (!bits.length && !stopped) return null;
+  return (
+    <div className="fc-usage">
+      {bits.map(([k, v]) => (
+        <span key={k}>
+          <b>{k}</b> {v}
+        </span>
+      ))}
+      {stopped && (
+        <span className="stopped">
+          <b>stopped</b> {stopped}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function ErrCard({ status, code, message }) {
+  return (
+    <div className="fc-err">
+      <div className="e-h">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M12 8.5v5M12 16.6v.3" /><circle cx="12" cy="12" r="9" /></svg>
+        {status || 'Error'}
+      </div>
+      <div>{message || ''}</div>
+      <div className="e-c">{code || ''}</div>
+    </div>
+  );
+}
+
+// ---- The preview panel --------------------------------------------------------
+//
+// Every output is `{ file_name, mime_type }`. A file's bytes come only from
+// `forecastOutputUrl(threadId, file_name)`, the backend's download route.
+
 function ArtifactRail({ outputs, selectedFile, onExpand, onSelect }) {
   return (
     <aside className="w-12 shrink-0 flex flex-col items-center gap-1 py-2 border-l border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900">
       <button
         type="button"
         onClick={onExpand}
-        title="Show artifacts"
-        aria-label="Show artifacts"
+        title="Show files"
+        aria-label="Show files"
         className="w-8 h-8 rounded-md grid place-items-center text-ink-500 dark:text-slate-400 hover:bg-ink-100 dark:hover:bg-slate-800"
       >
         <IconArrowLeft width={14} height={14} />
@@ -852,12 +1340,10 @@ function ArtifactRail({ outputs, selectedFile, onExpand, onSelect }) {
   );
 }
 
-// The expanded panel: one tab per output file, a download from the backend's
-// download-by-name route, a collapse control, then the rendering below.
 function ArtifactPanel({ outputs, selectedFile, onSelect, onCollapse, threadId, busy, refreshTick }) {
   const selected = outputs.find((o) => o.file_name === selectedFile) || outputs[0];
   return (
-    <aside className="w-1/2 min-w-[420px] shrink-0 flex flex-col bg-ink-50 dark:bg-slate-950">
+    <aside className="w-[45%] min-w-[420px] shrink-0 flex flex-col border-l border-ink-200 dark:border-slate-800 bg-ink-50 dark:bg-slate-950">
       <div className="flex items-center gap-2 border-b border-ink-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2">
         <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto">
           {outputs.map((out) => {
@@ -867,7 +1353,7 @@ function ArtifactPanel({ outputs, selectedFile, onSelect, onCollapse, threadId, 
                 key={out.file_name}
                 type="button"
                 onClick={() => onSelect(out.file_name)}
-                title={out.file_name}
+                title={out.description || out.file_name}
                 className={[
                   'shrink-0 max-w-[220px] inline-flex items-center gap-1.5 text-[12px] px-2.5 py-1.5 rounded-md border',
                   active
@@ -895,7 +1381,7 @@ function ArtifactPanel({ outputs, selectedFile, onSelect, onCollapse, threadId, 
           type="button"
           onClick={onCollapse}
           title="Collapse"
-          aria-label="Collapse artifacts"
+          aria-label="Collapse files"
           className="shrink-0 w-8 h-8 rounded-md grid place-items-center text-ink-500 dark:text-slate-400 hover:bg-ink-100 dark:hover:bg-slate-800"
         >
           <IconArrowRight width={14} height={14} />
@@ -903,39 +1389,20 @@ function ArtifactPanel({ outputs, selectedFile, onSelect, onCollapse, threadId, 
       </div>
       <div className="flex-1 min-h-0 p-3">
         {selected ? (
-          <ArtifactView output={selected} threadId={threadId} busy={busy} refreshTick={refreshTick} />
+          <FilePreview key={selected.file_name} output={selected} threadId={threadId} busy={busy} refreshTick={refreshTick} />
         ) : (
-          <div className="h-full grid place-items-center text-[12px] text-ink-400 dark:text-slate-500">
-            No file selected
-          </div>
+          <div className="h-full grid place-items-center text-[12px] text-ink-400 dark:text-slate-500">No file selected</div>
         )}
       </div>
     </aside>
   );
 }
 
-// One output's rendering, chosen from `mime_type` (extension only as a
-// fallback for `application/octet-stream`). Remounts `FilePreview` on every
-// `file_name` change so its internal fetch state always starts clean.
-function ArtifactView({ output, threadId, busy, refreshTick }) {
-  return (
-    <FilePreview
-      key={output.file_name}
-      output={output}
-      threadId={threadId}
-      busy={busy}
-      refreshTick={refreshTick}
-    />
-  );
-}
-
 const ARTIFACT_SHELL =
   'h-full flex flex-col min-h-0 rounded-md bg-white dark:bg-slate-900 border border-ink-200 dark:border-slate-700 overflow-hidden';
 
-// Fetches and renders ONE file. `busy` holds off every fetch until the
-// current turn ends (a rebuild may still be mid-flight); `refreshTick`
-// forces a re-fetch when a `done`/`error` names this same file again, since
-// a rebuilt file keeps its file_name and would otherwise look unchanged.
+// Fetches and renders ONE file. `busy` holds off every fetch until the current
+// turn ends; `refreshTick` re-fetches after a turn, since a rebuilt file keeps its name.
 function FilePreview({ output, threadId, busy, refreshTick }) {
   const { file_name, mime_type } = output;
   const kind = previewKind(file_name, mime_type);
@@ -949,7 +1416,7 @@ function FilePreview({ output, threadId, busy, refreshTick }) {
   const [textTruncated, setTextTruncated] = useState(false);
 
   useEffect(() => {
-    if (busy) return; // the file behind this name may be mid-rewrite
+    if (busy) return;
     if (kind !== 'sheet' && kind !== 'text') return;
     let cancelled = false;
     setLoading(true);
@@ -985,12 +1452,7 @@ function FilePreview({ output, threadId, busy, refreshTick }) {
   if (kind === 'pdf') {
     return (
       <div className={ARTIFACT_SHELL}>
-        <iframe
-          title={file_name}
-          src={downloadUrl}
-          className="block w-full flex-1 min-h-0 bg-white"
-          style={{ border: 0 }}
-        />
+        <iframe title={file_name} src={downloadUrl} className="block w-full flex-1 min-h-0 bg-white" style={{ border: 0 }} />
       </div>
     );
   }
@@ -1000,40 +1462,26 @@ function FilePreview({ output, threadId, busy, refreshTick }) {
       <div className={`${ARTIFACT_SHELL} grid place-items-center gap-2 text-[12px] text-ink-400 dark:text-slate-500 text-center px-6`}>
         <div>No preview is available for {file_name}.</div>
         <div className="flex items-center gap-3">
-          <a href={downloadUrl} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">
-            Open
-          </a>
-          <a href={downloadUrl} download={file_name} className="text-brand-600 dark:text-brand-400 hover:underline">
-            Download
-          </a>
+          <a href={downloadUrl} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">Open</a>
+          <a href={downloadUrl} download={file_name} className="text-brand-600 dark:text-brand-400 hover:underline">Download</a>
         </div>
       </div>
     );
   }
 
   if (busy) {
-    return (
-      <div className={`${ARTIFACT_SHELL} grid place-items-center text-[12px] text-ink-400 dark:text-slate-500`}>
-        Waiting for the turn to finish…
-      </div>
-    );
+    return <div className={`${ARTIFACT_SHELL} grid place-items-center text-[12px] text-ink-400 dark:text-slate-500`}>Waiting for the turn to finish…</div>;
   }
 
   if (loading) {
-    return (
-      <div className={`${ARTIFACT_SHELL} grid place-items-center text-[12px] text-ink-400 dark:text-slate-500`}>
-        Loading {file_name}…
-      </div>
-    );
+    return <div className={`${ARTIFACT_SHELL} grid place-items-center text-[12px] text-ink-400 dark:text-slate-500`}>Loading {file_name}…</div>;
   }
 
   if (error) {
     return (
       <div className={`${ARTIFACT_SHELL} grid place-items-center gap-2 text-[12px] text-rose-600 dark:text-rose-400 text-center px-6`}>
         <div>Could not load {file_name}: {error}</div>
-        <a href={downloadUrl} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">
-          Open directly
-        </a>
+        <a href={downloadUrl} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">Open directly</a>
       </div>
     );
   }
@@ -1070,329 +1518,15 @@ function FilePreview({ output, threadId, busy, refreshTick }) {
             Showing first {rowsShown.toLocaleString()} of {rowsTotal.toLocaleString()} rows.
           </div>
         )}
-        <iframe
-          title={`${file_name} — ${activeName}`}
-          srcDoc={html}
-          sandbox=""
-          className="block w-full flex-1 min-h-0 bg-white"
-          style={{ border: 0 }}
-        />
+        <iframe title={`${file_name} — ${activeName}`} srcDoc={html} sandbox="" className="block w-full flex-1 min-h-0 bg-white" style={{ border: 0 }} />
       </div>
     );
   }
 
-  // kind === 'text'
   return (
     <div className={`${ARTIFACT_SHELL} overflow-auto p-3`}>
-      {textTruncated && (
-        <div className="mb-2 text-[11px] text-amber-700 dark:text-amber-400">
-          Showing the first 200 KB of {file_name}.
-        </div>
-      )}
+      {textTruncated && <div className="mb-2 text-[11px] text-amber-700 dark:text-amber-400">Showing the first 200 KB of {file_name}.</div>}
       <pre className="text-[12px] whitespace-pre-wrap break-words text-ink-800 dark:text-slate-200">{text}</pre>
-    </div>
-  );
-}
-
-// Folds RUNS of adjacent `tool_use` parts sharing one `name` into a single
-// group item for display only — `message.parts` itself is never touched, so
-// grouping is recomputed fresh on every render and is pure rendering, not a
-// state transform. A run breaks on any non-`tool_use` part or a change of
-// tool name; a run of exactly one call is left as that bare part, so a lone
-// call renders exactly as it always has.
-function groupToolCalls(parts) {
-  const grouped = [];
-  let i = 0;
-  while (i < parts.length) {
-    const part = parts[i];
-    if (part.type === 'tool_use') {
-      let end = i + 1;
-      while (
-        end < parts.length &&
-        parts[end].type === 'tool_use' &&
-        parts[end].name === part.name
-      ) {
-        end++;
-      }
-      const run = parts.slice(i, end);
-      grouped.push(run.length > 1 ? { type: 'tool_use_group', calls: run } : run[0]);
-      i = end;
-    } else {
-      grouped.push(part);
-      i++;
-    }
-  }
-  return grouped;
-}
-
-function MessageBubble({ message, onOpenArtifact, threadId }) {
-  if (message.role === 'user') {
-    const textParts = message.parts.filter((p) => p.type === 'text');
-    const attachmentParts = message.parts.filter((p) => p.type === 'attachment');
-    const noteParts = message.parts.filter((p) => p.type === 'attachment_note');
-    return (
-      <div className="self-end max-w-[80%] flex flex-col items-end gap-1.5">
-        {attachmentParts.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 justify-end">
-            {attachmentParts.map((p, i) => (
-              <a
-                key={i}
-                href={p.url}
-                target="_blank"
-                rel="noreferrer"
-                title={p.url}
-                className="inline-flex items-center gap-1.5 max-w-[240px] rounded-md border border-brand-300 dark:border-brand-500/40 bg-brand-50 dark:bg-brand-500/10 px-2 py-1 text-[11.5px] text-brand-700 dark:text-brand-500"
-              >
-                <IconLink width={12} height={12} />
-                <span className="truncate">{p.name}</span>
-              </a>
-            ))}
-          </div>
-        )}
-        {noteParts.length > 0 && (
-          <div className="flex flex-col items-end gap-0.5">
-            {noteParts.map((p, i) => (
-              <span
-                key={i}
-                className="inline-flex items-center gap-1.5 text-[11px] text-ink-500 dark:text-slate-400 italic"
-              >
-                <IconLink width={11} height={11} />
-                {p.text}
-              </span>
-            ))}
-          </div>
-        )}
-        {textParts.length > 0 && (
-          <div className="rounded-2xl rounded-br-sm bg-brand-600 text-white px-4 py-2.5 text-[13.5px] whitespace-pre-wrap">
-            {textParts.map((p, i) => (
-              <span key={i}>{p.text}</span>
-            ))}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <div className="self-start max-w-[90%] flex flex-col gap-2">
-      {groupToolCalls(message.parts).map((p, i) => {
-        if (p.type === 'text') {
-          return (
-            <div
-              key={i}
-              className="rounded-2xl rounded-bl-sm bg-white dark:bg-slate-900 border border-ink-200 dark:border-slate-800 px-4 py-3 text-[13.5px] text-ink-900 dark:text-slate-100 whitespace-pre-wrap"
-            >
-              {p.text}
-            </div>
-          );
-        }
-        if (p.type === 'tool_use_group') {
-          // Keyed by the run's first call id (stable — see `groupToolCalls`)
-          // so this component's own `open` state survives a call joining the
-          // run mid-stream instead of resetting or forcing open.
-          return <ToolCallGroup key={p.calls[0].id} calls={p.calls} />;
-        }
-        if (p.type === 'tool_use') {
-          return <ToolCall key={i} call={p} />;
-        }
-        if (p.type === 'tool_result') {
-          return <ToolResult key={i} result={p} />;
-        }
-        if (p.type === 'output_file') {
-          return <DeliverableCard key={i} deliverable={p} threadId={threadId} onOpen={onOpenArtifact} />;
-        }
-        if (p.type === 'system_note') {
-          return (
-            <div
-              key={i}
-              className={[
-                'text-[12px] italic',
-                p.error ? 'text-rose-600 dark:text-rose-400' : 'text-ink-500 dark:text-slate-400',
-              ].join(' ')}
-            >
-              {p.text}
-            </div>
-          );
-        }
-        return null;
-      })}
-    </div>
-  );
-}
-
-// A delivered file as a chat card — file name, and Open + Download links to
-// the backend's download-by-name route. Every listed file is downloadable,
-// so there is no failure state here any more. Clicking the name or icon
-// focuses the artifact panel on the file.
-function DeliverableCard({ deliverable, threadId, onOpen }) {
-  const { file_name } = deliverable;
-  const downloadUrl = forecastOutputUrl(threadId, file_name);
-  return (
-    <div className="rounded-md border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 px-3 py-2.5 flex items-center gap-3 max-w-md">
-      <button
-        type="button"
-        onClick={() => onOpen(file_name)}
-        title="Open in the artifact panel"
-        className="shrink-0 w-8 h-8 rounded-md bg-emerald-100 dark:bg-emerald-500/20 grid place-items-center text-emerald-700 dark:text-emerald-400 hover:bg-emerald-200 dark:hover:bg-emerald-500/30"
-      >
-        <IconChart width={16} height={16} />
-      </button>
-      <div className="flex-1 min-w-0">
-        <button
-          type="button"
-          onClick={() => onOpen(file_name)}
-          className="block w-full text-left text-[12.5px] font-medium text-ink-900 dark:text-slate-100 truncate hover:underline"
-          title={file_name}
-        >
-          {file_name}
-        </button>
-      </div>
-      <div className="shrink-0 flex items-center gap-2">
-        <a
-          href={downloadUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="text-[12px] text-emerald-700 dark:text-emerald-400 hover:underline"
-        >
-          Open
-        </a>
-        <a
-          href={downloadUrl}
-          download={file_name}
-          className="inline-flex items-center gap-1.5 text-[12px] px-3 py-1.5 rounded-md bg-emerald-600 text-white font-medium hover:bg-emerald-700"
-        >
-          <IconDownload width={13} height={13} />
-          Download
-        </a>
-      </div>
-    </div>
-  );
-}
-
-// Display label for one tool call — shared by the single-call row and the
-// collapsed group row so the two never drift apart.
-function toolCallLabel(call) {
-  return call.name === 'Skill' ? `Skill · ${call.input?.name || '?'}` : call.name;
-}
-
-// pending | ok | error for one call, from whether/how its result landed.
-function toolCallStatus(call) {
-  if (!call.result) return 'pending';
-  return call.result.is_error ? 'error' : 'ok';
-}
-
-// A run's status: any child error wins; otherwise pending until every child
-// has a result, then ok. "otherwise normal styling" from the brief covers
-// both ok and pending here, the same way a single in-flight call already
-// reads as its own (non-error) pending dot.
-function groupStatus(calls) {
-  if (calls.some((c) => c.result?.is_error)) return 'error';
-  if (calls.every((c) => c.result)) return 'ok';
-  return 'pending';
-}
-
-function StatusDot({ status }) {
-  return (
-    <span
-      className={[
-        'inline-block w-2 h-2 rounded-full',
-        status === 'pending'
-          ? 'bg-amber-500 animate-pulse'
-          : status === 'error'
-            ? 'bg-rose-500'
-            : 'bg-emerald-500',
-      ].join(' ')}
-    />
-  );
-}
-
-function ToolCall({ call }) {
-  const [open, setOpen] = useState(false);
-  const summary = toolCallLabel(call);
-  const status = toolCallStatus(call);
-  return (
-    <div className="rounded-md border border-ink-200 dark:border-slate-800 bg-ink-50 dark:bg-slate-900 text-[12px] overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="w-full flex items-center justify-between px-3 py-2 hover:bg-ink-100 dark:hover:bg-slate-800"
-      >
-        <span className="flex items-center gap-2">
-          <StatusDot status={status} />
-          <span className="font-mono text-ink-700 dark:text-slate-200">{summary}</span>
-        </span>
-        <span className="text-ink-400 dark:text-slate-500">{open ? '−' : '+'}</span>
-      </button>
-      {open && (
-        <div className="px-3 py-2 border-t border-ink-200 dark:border-slate-800 space-y-2">
-          <div>
-            <div className="text-[11px] uppercase tracking-wider text-ink-400 dark:text-slate-500 mb-1">
-              Input
-            </div>
-            <pre className="text-[11px] bg-white dark:bg-slate-950 p-2 rounded border border-ink-200 dark:border-slate-800 overflow-auto max-h-60">
-              {JSON.stringify(call.input, null, 2)}
-            </pre>
-          </div>
-          {call.result && (
-            <div>
-              <div className="text-[11px] uppercase tracking-wider text-ink-400 dark:text-slate-500 mb-1">
-                Result {call.result.is_error ? '(error)' : ''}
-              </div>
-              <pre className="text-[11px] bg-white dark:bg-slate-950 p-2 rounded border border-ink-200 dark:border-slate-800 overflow-auto max-h-80 whitespace-pre-wrap">
-                {typeof call.result.content === 'string'
-                  ? call.result.content
-                  : JSON.stringify(call.result.content, null, 2)}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// A run of 2+ consecutive `tool_use` calls sharing one `name` (see
-// `groupToolCalls`), collapsed into one row by default. Expanding renders
-// every call in order with the unchanged `ToolCall`, so the detail view is
-// identical to today's — only the stacking above it collapses. The parent
-// keys this component by the run's first call's `id`, which stays the same
-// as later same-name calls join the run mid-stream, so `open` here survives
-// every re-render without resetting and without ever being forced open.
-function ToolCallGroup({ calls }) {
-  const [open, setOpen] = useState(false);
-  const label = toolCallLabel(calls[0]);
-  const status = groupStatus(calls);
-  return (
-    <div className="rounded-md border border-ink-200 dark:border-slate-800 bg-ink-50 dark:bg-slate-900 text-[12px] overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="w-full flex items-center justify-between px-3 py-2 hover:bg-ink-100 dark:hover:bg-slate-800"
-      >
-        <span className="flex items-center gap-2">
-          <StatusDot status={status} />
-          <span className="font-mono text-ink-700 dark:text-slate-200">{label}</span>
-          <span className="inline-flex items-center rounded-full bg-ink-200 dark:bg-slate-700 text-ink-600 dark:text-slate-300 text-[10.5px] font-medium px-1.5 py-0.5">
-            x{calls.length}
-          </span>
-        </span>
-        <span className="text-ink-400 dark:text-slate-500">{open ? '−' : '+'}</span>
-      </button>
-      {open && (
-        <div className="px-3 py-2 border-t border-ink-200 dark:border-slate-800 space-y-1.5">
-          {calls.map((call) => (
-            <ToolCall key={call.id} call={call} />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ToolResult({ result }) {
-  return (
-    <div className="text-[11px] text-ink-400 dark:text-slate-500 italic">
-      [orphan tool_result {result.tool_use_id?.slice(0, 6)}]
     </div>
   );
 }

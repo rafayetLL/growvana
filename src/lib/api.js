@@ -4,6 +4,7 @@
 // directly; CORS on the backend handles the cross-origin call.
 
 import { jsonHeaders } from './apiKey';
+import { dummyAccountIdFor } from './growvanaAccount';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL;
 
@@ -17,8 +18,17 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL;
  * local relay (see webhook-relay/), which forwards them to any SSE
  * subscriber on `/relay/events/{task_id}`.
  */
-export async function initChat({ thread_id, company_url, file_urls, webhook_request }) {
-  const body = { init_request: { thread_id, company_url, file_urls } };
+export async function initChat({ thread_id, company_url, file_urls, memory_selection, webhook_request }) {
+  const body = {
+    init_request: {
+      thread_id,
+      company_url,
+      file_urls,
+      growvana_account_id: dummyAccountIdFor(thread_id),
+      // undefined (dropped by JSON.stringify) = the agent's default; see lib/memoryApi.js.
+      memory_selection,
+    },
+  };
   if (webhook_request) body.webhook_request = webhook_request;
 
   const res = await fetch(`${API_BASE}/chat/init`, {

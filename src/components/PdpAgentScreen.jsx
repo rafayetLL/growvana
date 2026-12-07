@@ -6,6 +6,7 @@ import Composer from './Composer.jsx';
 import GapQuestions from './GapQuestions.jsx';
 import { ChatMessageItem } from './MessageRenderers.jsx';
 import BlueprintPicker from './BlueprintPicker.jsx';
+import MemoryPicker from './MemoryPicker.jsx';
 import { initPdpAgent, initPdpAgentWithPdf, streamPdpAgent } from '../lib/pdpAgentApi.js';
 import { buildWebhookRequest, subscribeProgress } from '../lib/webhookBus.js';
 import { useNewThread, useThreadNav, useThreadResume } from '../lib/threadNav.jsx';
@@ -789,6 +790,8 @@ export default function PdpAgentScreen({
   // with no project session behind the screen could only supply a PDF, even though
   // the Blueprint they wanted was sitting on a Foundation thread already.
   const [pickedBlueprintId, setPickedBlueprintId] = useState('');
+  // undefined = the agent's default; see lib/memoryApi.js.
+  const [memorySelection, setMemorySelection] = useState(undefined);
   // What init actually sends. A PICKED Blueprint wins over the session's own, because
   // choosing one is a deliberate act and the session's arrives silently on a prop.
   const effectiveFoundationId = pickedBlueprintId || foundationThreadId || '';
@@ -1166,6 +1169,7 @@ export default function PdpAgentScreen({
       product_url: path === 'page_scrape' ? productUrl.trim() : undefined,
       product_text: path === 'raw_input' ? productText.trim() : undefined,
       image_urls: path === 'raw_input' && cleanedImageUrls.length ? cleanedImageUrls : undefined,
+      memory_selection: memorySelection,
     };
 
     try {
@@ -1547,6 +1551,7 @@ export default function PdpAgentScreen({
             setPdfFile={setPdfFile}
             pickedBlueprintId={pickedBlueprintId}
             setPickedBlueprintId={setPickedBlueprintId}
+            onMemoryChange={setMemorySelection}
             hasFoundation={!!foundationThreadId}
             initLoading={initLoading}
             initError={initError}
@@ -1794,7 +1799,7 @@ function SetupView({
   // `setFoundationId`, `hasProjectFoundation`. Restore them together with the
   // state and the `Field` below.
   pdfFile, setPdfFile, hasFoundation,
-  pickedBlueprintId, setPickedBlueprintId,
+  pickedBlueprintId, setPickedBlueprintId, onMemoryChange,
   initLoading, initError, intake, intakeTitle, onStart,
   // Why reopening a past audit did not work. Shown above the form rather than
   // instead of it: the form is still the way forward, and a failed reopen must not
@@ -2043,6 +2048,8 @@ function SetupView({
             />
           </Field>
         </Card>
+
+        <MemoryPicker className="mt-5" onChange={onMemoryChange} />
 
         {initError && (
           <div className="mt-5 text-[12.5px] text-danger bg-danger/5 border border-danger/30 rounded-lg px-3 py-2">
